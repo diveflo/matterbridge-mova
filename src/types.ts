@@ -61,7 +61,7 @@ export interface DeviceStatus {
   waterFlow: MovaWaterFlow;
   cleaningMode?: MovaCleaningMode;
   errorCode: MovaErrorCode;
-  currentArea?: number;
+  currentArea?: number | null;
   cleaningTime?: number;
   cleanedArea?: number;
   // Accessory status
@@ -77,7 +77,8 @@ export interface DeviceStatus {
 export interface RoomInfo {
   id: number;
   name: string;
-  floorId?: number;
+  roomType?: number;
+  floorNumber?: number;
   icon?: string;
 }
 

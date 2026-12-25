@@ -144,13 +144,13 @@ describe('MOVA cloud response parsing', () => {
   it('returns cached rooms from MQTT without reaching cloud storage', async () => {
     const cloud = createCloud();
     (cloud as any).cachedRooms.set('vacuum-1', [
-      { id: 11, name: 'Kitchen', floorId: 4 },
-      { id: 12, name: 'Hallway', floorId: 8 },
+      { id: 11, name: 'Kitchen', roomType: 4 },
+      { id: 12, name: 'Hallway', roomType: 8 },
     ]);
 
     await expect(cloud.getRoomInfo('vacuum-1')).resolves.toEqual([
-      { id: 11, name: 'Kitchen', floorId: 4 },
-      { id: 12, name: 'Hallway', floorId: 8 },
+      { id: 11, name: 'Kitchen', roomType: 4 },
+      { id: 12, name: 'Hallway', roomType: 8 },
     ]);
 
     const rooms = cloud.getCachedRooms('vacuum-1');
@@ -385,9 +385,9 @@ describe('MOVA cloud map parsing', () => {
     });
 
     expect(rooms).toEqual([
-      { id: 11, name: 'Kitchen Island', floorId: 4 },
-      { id: 12, name: 'Primary Bedroom', floorId: 2 },
-      { id: 13, name: 'Primary Bedroom 2', floorId: 2 },
+      { id: 11, name: 'Kitchen Island', roomType: 4 },
+      { id: 12, name: 'Primary Bedroom', roomType: 2 },
+      { id: 13, name: 'Primary Bedroom 2', roomType: 2 },
     ]);
   });
 
@@ -400,14 +400,14 @@ describe('MOVA cloud map parsing', () => {
       }),
     ).toString('base64');
 
-    expect(parseRoomsFromMapData(payload)).toEqual([{ id: 7, name: 'Office', floorId: 12 }]);
+    expect(parseRoomsFromMapData(payload)).toEqual([{ id: 7, name: 'Office', roomType: 12 }]);
     expect(parseRoomsFromMapData('not a map')).toEqual([]);
     expect(parseRoomsFromMapData({ seg_inf: { invalid: null } })).toEqual([]);
   });
 
   it('stores rooms found during proactive map fetch and calls room update callbacks', async () => {
     const cloud = createCloud();
-    const rooms = [{ id: 11, name: 'Kitchen', floorId: 4 }];
+    const rooms = [{ id: 11, name: 'Kitchen', roomType: 4 }];
     const roomCallback = vi.fn();
     (cloud as any).deviceOwnerIds.set('vacuum-1', 'owner-1');
     (cloud as any).fetchMapFromCloudStorage = vi.fn(async (did: string, path: string) => {

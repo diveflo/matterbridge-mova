@@ -6,7 +6,9 @@
  */
 
 import { RoboticVacuumCleaner } from 'matterbridge/devices';
+import { MatterbridgeServiceAreaServer } from 'matterbridge/behaviors';
 
+import { RoomProgress, serviceAreas, type AreaReport } from './serviceArea.js';
 import type { MovaPlatform } from './platform.js';
 import type { MovaCloudProtocol } from './movaCloud.js';
 import type { MovaDevice, DeviceStatus, RoomInfo } from './types.js';
@@ -19,7 +21,6 @@ import {
   RVC_OPERATIONAL_STATES,
   RVC_RUN_MODES,
   RVC_SUPPORTED_CLEAN_MODES,
-  SERVICE_AREA_ROOM_TYPE,
   configuredSuctionLevel,
   configuredVacuumAndMopMode,
   defaultRvcCleanMode,
@@ -62,13 +63,6 @@ function commandMode(data: unknown): number | undefined {
   return typeof mode === 'number' && Number.isSafeInteger(mode) ? mode : undefined;
 }
 
-function commandAreas(data: unknown): number[] | undefined | null {
-  const areas = commandField(data, 'newAreas');
-  if (areas === undefined) return undefined;
-  if (!Array.isArray(areas) || !areas.every((area) => typeof area === 'number' && Number.isSafeInteger(area))) return null;
-  return areas;
-}
-
 /**
  * Discover and register Mova vacuum as Matter RVC device.
  *
@@ -94,39 +88,8 @@ export async function discoverAndRegisterDevices(
 
   log.info(`Creating Matter RVC device for ${device.name} (${device.model})`);
 
-  // Generate service areas from rooms
-  // Note: mapId must be null when supportedMaps is empty (Matter spec requirement)
-  const supportedAreas =
-    rooms.length > 0
-      ? rooms.map((room) => ({
-          areaId: room.id,
-          mapId: null, // Must be null when supportedMaps is empty
-          areaInfo: {
-            locationInfo: {
-              locationName: room.name,
-              floorNumber: room.floorId ?? null,
-              areaType: SERVICE_AREA_ROOM_TYPE,
-            },
-            landmarkInfo: null,
-          },
-        }))
-      : [
-          // Default area if no rooms available
-          {
-            areaId: 1,
-            mapId: null,
-            areaInfo: {
-              locationInfo: {
-                locationName: 'Home',
-                floorNumber: null,
-                areaType: SERVICE_AREA_ROOM_TYPE,
-              },
-              landmarkInfo: null,
-            },
-          },
-        ];
-  let supportedAreaIds = supportedAreas.map((area) => area.areaId);
-  const initialSelectedAreas = [...supportedAreaIds];
+  const supportedAreas = serviceAreas(rooms.length ? rooms : [{ id: 1, name: 'Home' }]);
+  const roomProgress = new RoomProgress(supportedAreas.map((area) => area.areaId));
 
   // Determine initial operational state
   const initialOperationalState = initialStatus ? getOperationalStateFromMova(initialStatus.state, initialStatus.status) : RvcOperationalStateValue.Docked;
@@ -134,25 +97,20 @@ export async function discoverAndRegisterDevices(
   // Determine initial run mode from status (must match logic in updateStatus)
   const initialRunMode = initialStatus ? getRunModeFromMova(initialStatus.state, initialStatus.status) : RvcRunModeValue.Idle;
 
-  // Create the RVC device using RoboticVacuumCleaner class
-  // Use 'server' mode for Apple Home compatibility
-  const rvc = new RoboticVacuumCleaner(
-    device.name, // name
-    device.did, // serial
-    'server', // mode - server for Apple Home compatibility
-    initialRunMode, // currentRunMode - computed from initial status
-    RVC_RUN_MODES, // supportedRunModes
-    initialCleanMode, // currentCleanMode
-    RVC_SUPPORTED_CLEAN_MODES, // supportedCleanModes
-    null, // currentPhase
-    null, // phaseList
-    initialOperationalState, // operationalState
-    RVC_OPERATIONAL_STATES, // operationalStateList
-    supportedAreas, // supportedAreas
-    initialSelectedAreas, // selectedAreas
-    null, // currentArea
-    [], // supportedMaps
-  );
+  const rvc = new RoboticVacuumCleaner(device.name, device.did, {
+    mode: 'server',
+    currentRunMode: initialRunMode,
+    supportedRunModes: RVC_RUN_MODES,
+    currentCleanMode: initialCleanMode,
+    supportedCleanModes: RVC_SUPPORTED_CLEAN_MODES,
+    operationalState: initialOperationalState,
+    operationalStateList: RVC_OPERATIONAL_STATES,
+    supportedAreas,
+    selectedAreas: [],
+    currentArea: null,
+    supportedMaps: [],
+    progress: [], // Enable ServiceArea.ProgressReporting.
+  });
 
   // Set additional identifiers
   rvc.uniqueId = device.did;
@@ -162,13 +120,25 @@ export async function discoverAndRegisterDevices(
   let trackedCleanMode = initialCleanMode;
   let trackedOperationalState = initialOperationalState;
   let trackedError: number | null | undefined = undefined; // undefined = not yet set
-  let selectedAreas: number[] = [...initialSelectedAreas];
-  let trackedCurrentArea: number | null = null;
+  let latestStatus: DeviceStatus | undefined;
 
-  async function runOptimisticCloudCommand(description: string, command: () => Promise<boolean>, rollback: () => void): Promise<void> {
+  // Matterbridge validates SelectAreas and commits the selection in its own transaction.
+  // Read the accepted value instead of writing to the cluster from the command handler.
+  function selection(): number[] {
+    return [...rvc.stateOf(MatterbridgeServiceAreaServer).selectedAreas];
+  }
+
+  function publishAreas(report: AreaReport | undefined): void {
+    if (!report) return;
+    log.debug(`ServiceArea for ${device.name}: ${JSON.stringify(report)}`);
+    rvc.setStateOf(MatterbridgeServiceAreaServer, report).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
+  }
+
+  async function runOptimisticCloudCommand(description: string, command: () => Promise<boolean>, rollback: () => void, onSuccess: () => AreaReport | undefined): Promise<void> {
     try {
       const success = await command();
       if (success) {
+        publishAreas(onSuccess());
         platform.refreshAfterCommand(device.did);
         return;
       }
@@ -182,43 +152,6 @@ export async function discoverAndRegisterDevices(
     } catch (error) {
       log.error(`${description} rollback failed: ${error}`);
     }
-  }
-
-  function normalizeSelectedAreas(areas: number[] | undefined): number[] {
-    if (!areas) {
-      return [...supportedAreaIds];
-    }
-    if (areas.length === 0) {
-      return [...supportedAreaIds];
-    }
-
-    return Array.from(new Set(areas));
-  }
-
-  function isWholeHomeSelection(areas: number[]): boolean {
-    return supportedAreaIds.length > 0 && areas.length === supportedAreaIds.length && supportedAreaIds.every((id) => areas.includes(id));
-  }
-
-  function currentAreaForSelection(areas: number[]): number | null {
-    return areas[0] ?? supportedAreaIds[0] ?? null;
-  }
-
-  function setCurrentArea(area: number | null): void {
-    trackedCurrentArea = area;
-    rvc.setAttribute('ServiceArea', 'currentArea', trackedCurrentArea, log);
-  }
-
-  function setCurrentAreaAfterCommand(area: number | null): void {
-    setTimeout(() => {
-      setCurrentArea(area);
-    }, 0);
-  }
-
-  function setOperationalStateAfterCommand(operationalState: number): void {
-    setTimeout(() => {
-      trackedOperationalState = operationalState;
-      rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-    }, 0);
   }
 
   // ============================================================================
@@ -256,11 +189,9 @@ export async function discoverAndRegisterDevices(
         // Idle - Stop cleaning
         const previousRunMode = trackedRunMode;
         const previousOperationalState = trackedOperationalState;
-        const previousCurrentArea = trackedCurrentArea;
 
         trackedRunMode = RvcRunModeValue.Idle;
         trackedOperationalState = RvcOperationalStateValue.Docked;
-        setCurrentAreaAfterCommand(null);
 
         await runOptimisticCloudCommand(
           `Stop cleaning for ${device.name}`,
@@ -270,24 +201,22 @@ export async function discoverAndRegisterDevices(
             rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
             trackedOperationalState = previousOperationalState;
             rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-            setCurrentArea(previousCurrentArea);
           },
+          () => roomProgress.finish(true),
         );
       } else if (newMode === RvcRunModeValue.Cleaning) {
         // Cleaning - Start cleaning
         const movaCleanMode = rvcToMovaCleanMode(trackedCleanMode, vacuumAndMopMode) ?? MovaCleaningMode.SweepingAndMopping;
         const movaFanSpeed = rvcToMovaFanSpeed(trackedCleanMode, suctionLevel);
-        const cleanWholeHome = isWholeHomeSelection(selectedAreas);
-        const targetAreas = [...selectedAreas];
-        const targetCurrentArea = currentAreaForSelection(targetAreas);
+        const beforeStart = latestStatus;
+        const targetAreas = selection();
+        const cleanWholeHome = !targetAreas.length || targetAreas.length === rvc.stateOf(MatterbridgeServiceAreaServer).supportedAreas.length;
         const previousRunMode = trackedRunMode;
         const previousOperationalState = trackedOperationalState;
-        const previousCurrentArea = trackedCurrentArea;
-        log.info(`Starting ${cleanWholeHome ? 'cleaning' : `rooms ${selectedAreas.join(', ')}`} with mode=${trackedCleanMode}, suction=${movaFanSpeed}`);
+        log.info(`Starting ${cleanWholeHome ? 'cleaning' : `rooms ${targetAreas.join(', ')}`} with mode=${trackedCleanMode}, suction=${movaFanSpeed}`);
 
         trackedRunMode = RvcRunModeValue.Cleaning;
         trackedOperationalState = RvcOperationalStateValue.Running;
-        setCurrentAreaAfterCommand(targetCurrentArea);
 
         await runOptimisticCloudCommand(
           `Start cleaning for ${device.name}`,
@@ -297,7 +226,14 @@ export async function discoverAndRegisterDevices(
             rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
             trackedOperationalState = previousOperationalState;
             rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-            setCurrentArea(previousCurrentArea);
+          },
+          () => {
+            const pending = roomProgress.start(targetAreas);
+            // MQTT can confirm cleaning before the cloud acknowledges the start command.
+            if (latestStatus && latestStatus !== beforeStart) {
+              return roomProgress.update(latestStatus, trackedRunMode, trackedOperationalState, trackedError != null, targetAreas) ?? pending;
+            }
+            return pending;
           },
         );
       } else if (newMode === RvcRunModeValue.Mapping) {
@@ -322,7 +258,6 @@ export async function discoverAndRegisterDevices(
 
       // Update the tracked mode - will be applied when cleaning starts via cleanRooms()
       trackedCleanMode = newMode;
-      rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
     }
   });
 
@@ -334,8 +269,9 @@ export async function discoverAndRegisterDevices(
       // Set run mode to Idle and operational state to Paused
       trackedRunMode = RvcRunModeValue.Idle;
       rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
+      // Matterbridge owns the operational-state write during Pause and Resume.
       trackedOperationalState = RvcOperationalStateValue.Paused;
-      rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
+      publishAreas(roomProgress.pause());
       platform.refreshAfterCommand(device.did);
     }
   });
@@ -349,7 +285,6 @@ export async function discoverAndRegisterDevices(
       trackedRunMode = RvcRunModeValue.Cleaning;
       rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
       trackedOperationalState = RvcOperationalStateValue.Running;
-      rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
       platform.refreshAfterCommand(device.did);
     }
   });
@@ -361,12 +296,9 @@ export async function discoverAndRegisterDevices(
 
     const previousRunMode = trackedRunMode;
     const previousOperationalState = trackedOperationalState;
-    const previousCurrentArea = trackedCurrentArea;
 
     trackedRunMode = RvcRunModeValue.Idle;
     trackedOperationalState = RvcOperationalStateValue.SeekingCharger;
-    setCurrentAreaAfterCommand(null);
-    setOperationalStateAfterCommand(RvcOperationalStateValue.SeekingCharger);
 
     await runOptimisticCloudCommand(
       `Return to dock for ${device.name}`,
@@ -380,23 +312,9 @@ export async function discoverAndRegisterDevices(
         rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
         trackedOperationalState = previousOperationalState;
         rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-        setCurrentArea(previousCurrentArea);
       },
+      () => roomProgress.finish(true),
     );
-  });
-
-  // ServiceArea: SelectAreas command
-  rvc.addCommandHandler('selectAreas', async (data: unknown) => {
-    const areas = commandAreas(data);
-    if (areas === null) {
-      log.warn(`SelectAreas command for ${device.name} ignored invalid area list`);
-      return;
-    }
-    const nextAreas = normalizeSelectedAreas(areas);
-
-    selectedAreas = nextAreas;
-    log.info(`SelectAreas command for ${device.name}: ${isWholeHomeSelection(selectedAreas) ? 'all rooms' : selectedAreas.join(', ')}`);
-    rvc.setAttribute('ServiceArea', 'selectedAreas', selectedAreas, log);
   });
 
   // ============================================================================
@@ -408,12 +326,14 @@ export async function discoverAndRegisterDevices(
    * @param status
    */
   function updateStatus(status: DeviceStatus): void {
-    // Update operational state
+    latestStatus = status;
     const newOperationalState = getOperationalStateFromMova(status.state, status.status);
     const newRunMode = getRunModeFromMova(status.state, status.status);
-    const newCurrentArea = status.currentArea ?? (newRunMode === RvcRunModeValue.Cleaning ? currentAreaForSelection(selectedAreas) : null);
+    const newError = getOperationalErrorFromMova(status.errorCode);
+    const report = roomProgress.update(status, newRunMode, newOperationalState, newError !== null, selection());
+    publishAreas(report);
     log.info(
-      `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status}, currentArea=${status.currentArea ?? 'null'} -> Matter operationalState=${operationalStateName(newOperationalState)}(${newOperationalState}), runMode=${runModeName(newRunMode)}(${newRunMode}), currentArea=${newCurrentArea ?? 'null'}`,
+      `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status}, currentArea=${status.currentArea ?? 'null'} -> Matter operationalState=${operationalStateName(newOperationalState)}(${newOperationalState}), runMode=${runModeName(newRunMode)}(${newRunMode}), currentArea=${report?.currentArea ?? 'null'}`,
     );
 
     if (newOperationalState !== trackedOperationalState) {
@@ -429,7 +349,6 @@ export async function discoverAndRegisterDevices(
     }
 
     // Update error state (Matter requires operationalError to always be set)
-    const newError = getOperationalErrorFromMova(status.errorCode);
     if (newError !== trackedError) {
       trackedError = newError;
       // errorStateId 0 = NoError, always set this attribute
@@ -472,59 +391,21 @@ export async function discoverAndRegisterDevices(
       trackedCleanMode = defaultRvcCleanMode(suctionLevel);
       rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
     }
-
-    // Update current area if cleaning
-    try {
-      setCurrentArea(newCurrentArea);
-    } catch {
-      // ServiceArea may not be supported
-    }
   }
 
-  // ============================================================================
-  // Room Update Handler
-  // ============================================================================
-
-  /**
-   *
-   * @param newRooms
-   */
   function updateRooms(newRooms: RoomInfo[]): void {
-    if (newRooms.length === 0) {
-      return;
-    }
+    if (!newRooms.length) return;
 
-    log.info(`Updating ServiceArea with ${newRooms.length} rooms: ${newRooms.map((r) => r.name).join(', ')}`);
+    const supportedAreas = serviceAreas(newRooms);
+    const ids = supportedAreas.map((area) => area.areaId);
+    const previous = rvc.stateOf(MatterbridgeServiceAreaServer);
+    const selectedAreas = previous.selectedAreas.filter((id) => ids.includes(id));
+    const currentArea = previous.currentArea != null && ids.includes(previous.currentArea) ? previous.currentArea : null;
+    const progress = previous.progress.filter(({ areaId }) => ids.includes(areaId));
+    roomProgress.updateRooms(ids);
 
-    // Generate new service areas from rooms
-    // Note: mapId must be null when supportedMaps is empty (Matter spec requirement)
-    const newSupportedAreas = newRooms.map((room) => ({
-      areaId: room.id,
-      mapId: null, // Must be null when supportedMaps is empty
-      areaInfo: {
-        locationInfo: {
-          locationName: room.name,
-          floorNumber: room.floorId ?? null,
-          areaType: SERVICE_AREA_ROOM_TYPE,
-        },
-        landmarkInfo: null,
-      },
-    }));
-    supportedAreaIds = newSupportedAreas.map((area) => area.areaId);
-
-    if (selectedAreas.length > 0) {
-      selectedAreas = selectedAreas.filter((areaId) => supportedAreaIds.includes(areaId));
-    } else {
-      selectedAreas = [...supportedAreaIds];
-    }
-
-    try {
-      rvc.setAttribute('ServiceArea', 'supportedAreas', newSupportedAreas, log);
-      rvc.setAttribute('ServiceArea', 'selectedAreas', selectedAreas, log);
-      log.info(`ServiceArea updated successfully with ${newRooms.length} rooms`);
-    } catch (error) {
-      log.error(`Failed to update ServiceArea: ${error}`);
-    }
+    // All references must remain valid when the room list changes.
+    rvc.setStateOf(MatterbridgeServiceAreaServer, { supportedAreas, selectedAreas, currentArea, progress }).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
   }
 
   // ============================================================================

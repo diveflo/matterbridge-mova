@@ -73,7 +73,7 @@ vi.mock('../src/mova.js', () => ({
 const { MovaPlatform } = await import('../src/platform.js');
 
 const matterbridge = {
-  matterbridgeVersion: '3.9.0',
+  matterbridgeVersion: '3.11.9',
 };
 
 const cloudDevice: MovaDevice = {
@@ -145,7 +145,7 @@ describe('MOVA platform lifecycle', () => {
   it('clamps too-low refresh intervals and validates the Matterbridge version', () => {
     const { platform, log } = createPlatform({ refreshInterval: 5 });
 
-    expect(platform.verifyMatterbridgeVersion).toHaveBeenCalledWith('3.4.0');
+    expect(platform.verifyMatterbridgeVersion).toHaveBeenCalledWith('3.10.12');
     expect((platform as any).refreshInterval).toBe(30);
     expect(log.warn).toHaveBeenCalledWith('Refresh interval too low, setting to 30 seconds');
   });
@@ -160,7 +160,7 @@ describe('MOVA platform lifecycle', () => {
   it('rejects unsupported Matterbridge versions', () => {
     mocks.setMatterbridgeVersionSupported(false);
 
-    expect(() => createPlatform()).toThrow('This plugin requires Matterbridge version >= "3.4.0"');
+    expect(() => createPlatform()).toThrow('This plugin requires Matterbridge version >= "3.10.12"');
   });
 
   it('does not login when required credentials are missing', async () => {
@@ -243,7 +243,7 @@ describe('MOVA platform lifecycle', () => {
     const { platform, cloud } = createPlatform({ username: 'user@example.com', password: 'secret', country: 'eu' });
     const cachedRooms: RoomInfo[] = [{ id: 12, name: 'Hallway' }];
     (platform as any).context = {
-      get: vi.fn(async () => cachedRooms),
+      get: vi.fn(async () => [{ ...cachedRooms[0], floorId: 8 }]),
       set: vi.fn(async () => {}),
     };
     cloud.getDevices.mockResolvedValueOnce([cloudDevice] as never);
@@ -254,7 +254,7 @@ describe('MOVA platform lifecycle', () => {
     await platform.onStart('test');
 
     expect((platform as any).context.get).toHaveBeenCalledWith('rooms_vacuum-1');
-    expect(mocks.discoverAndRegisterDevices).toHaveBeenCalledWith(platform, cloud, cloudDevice, cachedRooms, null);
+    expect(mocks.discoverAndRegisterDevices).toHaveBeenCalledWith(platform, cloud, cloudDevice, [{ ...cachedRooms[0], roomType: 8 }], null);
   });
 
   it('tolerates missing and failing persistent room storage', async () => {
