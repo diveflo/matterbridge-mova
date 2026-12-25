@@ -124,6 +124,7 @@ async function createRegisteredVacuum(options: { config?: Record<string, unknown
   const platform = {
     log,
     config: options.config ?? {},
+    refreshAfterCommand: vi.fn(),
     registerDevice,
   };
 
@@ -134,7 +135,7 @@ async function createRegisteredVacuum(options: { config?: Record<string, unknown
     throw new Error('Expected test vacuum to be registered');
   }
 
-  return { registered, endpoint, cloud, log, registerDevice };
+  return { registered, endpoint, cloud, log, registerDevice, refreshAfterCommand: platform.refreshAfterCommand };
 }
 
 async function waitForCommandSideEffects(): Promise<void> {
@@ -250,7 +251,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('starts whole-home cleaning with the configured suction and vacuum/mop mode', async () => {
-    const { endpoint, cloud } = await createRegisteredVacuum({
+    const { endpoint, refreshAfterCommand, cloud } = await createRegisteredVacuum({
       config: { suctionLevel: 'max', vacuumAndMopMode: 'vac-then-mop' },
     });
 
@@ -259,6 +260,7 @@ describe('MOVA robotic vacuum endpoint', () => {
 
     expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.MoppingAfterSweeping, MovaFanSpeed.Max);
     expect(cloud.cleanRooms).not.toHaveBeenCalled();
+    expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
   });
 
   it('exposes suction variants as Matter clean modes', async () => {
@@ -300,7 +302,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('optimistically updates Matter state and rolls back when a cloud command fails', async () => {
-    const { endpoint, cloud, log } = await createRegisteredVacuum();
+    const { endpoint, refreshAfterCommand, cloud, log } = await createRegisteredVacuum();
     cloud.startCleaning.mockResolvedValueOnce(false);
 
     await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
@@ -309,6 +311,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(log.warn).toHaveBeenCalledWith(`Start cleaning for ${movaDevice.name} failed; reverting optimistic Matter state`);
     expect(endpoint.lastAttribute('RvcRunMode', 'currentMode')).toBe(1);
     expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Charging);
+    expect(refreshAfterCommand).not.toHaveBeenCalled();
   });
 
   it('logs rejected cloud commands and rolls back optimistic state', async () => {
@@ -324,7 +327,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('cleans only selected rooms when the service-area selection is narrower than the whole home', async () => {
-    const { endpoint, cloud } = await createRegisteredVacuum();
+    const { endpoint, refreshAfterCommand, cloud } = await createRegisteredVacuum();
 
     await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
     await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
@@ -334,6 +337,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([12]);
     await waitForCommandSideEffects();
     expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBe(12);
+    expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
   });
 
   it('uses the first selected room as current area for all selected-room cleaning', async () => {
@@ -389,7 +393,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('pauses, resumes, stops, identifies, and returns home through the expected cloud commands', async () => {
-    const { endpoint, cloud } = await createRegisteredVacuum();
+    const { endpoint, refreshAfterCommand, cloud } = await createRegisteredVacuum();
 
     await endpoint.execute('identify');
     await endpoint.execute('pause');
@@ -405,6 +409,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await waitForCommandSideEffects();
     expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.SeekingCharger);
     expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBeNull();
+    expect(refreshAfterCommand).toHaveBeenCalledTimes(5);
   });
 
   it('rolls back Matter state when stopping fails after an optimistic idle update', async () => {

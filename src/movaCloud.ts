@@ -15,6 +15,7 @@ import {
   type AuthResult,
   type CloudSession,
   type MovaDevice,
+  type MiotProperty,
   type DeviceStatus,
   type MovaCountry,
   type RoomInfo,
@@ -702,8 +703,9 @@ export class MovaCloudProtocol {
    * Connect to device via MQTT for real-time communication.
    *
    * @param device
+   * @param onConnectionChange Reports status subscription availability, including reconnects.
    */
-  async connectMqtt(device: MovaDevice): Promise<boolean> {
+  async connectMqtt(device: MovaDevice, onConnectionChange?: (ready: boolean) => void): Promise<boolean> {
     if (!this.session || !device.bindDomain) {
       this.log.warn(`Cannot connect MQTT: no session=${!!this.session} or bindDomain=${device.bindDomain}`);
       return false;
@@ -728,6 +730,7 @@ export class MovaCloudProtocol {
     try {
       // Dynamic import of mqtt module
       const mqtt = await import('mqtt');
+      if (!this.session) return false;
 
       // Try connecting with access_token as password (most common OAuth pattern)
       const client = mqtt.connect({
@@ -742,36 +745,42 @@ export class MovaCloudProtocol {
         keepalive: 60,
         clean: true,
         reconnectPeriod: 5000,
+        resubscribe: false, // Check the broker's grants ourselves on every connection.
       });
+      // Keep reconnecting clients reachable so shutdown can stop them while offline.
+      this.mqttClients.set(device.did, client);
 
       return new Promise((resolve) => {
         const timeout = setTimeout(() => {
           this.log.warn('MQTT connection timeout after 20s');
+          this.mqttClients.delete(device.did);
           client.end(true);
           resolve(false);
         }, 20000);
 
         client.on('connect', () => {
-          clearTimeout(timeout);
-          this.log.info(`MQTT connected for ${device.name}`);
-          this.mqttClients.set(device.did, client);
+          if (this.mqttClients.get(device.did) !== client) return;
 
-          // Subscribe to device status topics
+          // A connected socket alone doesn't guarantee that status updates can arrive.
           const country = this.session?.country || 'eu';
           const topics = [`/status/${device.did}/${uid}/${device.model}/${country}/`, `/status/${device.did}/#`, `+/${device.did}/#`];
-
-          for (const topic of topics) {
-            client.subscribe(topic, { qos: 0 });
-          }
+          client.subscribe(topics, { qos: 0 }, (error, grants, packet) => {
+            if (!client.connected || this.mqttClients.get(device.did) !== client) return;
+            clearTimeout(timeout);
+            // MQTT.js reports an error even if only one of the wildcard topics was denied.
+            const ready = error ? packet?.granted.some((code) => code === 0) : grants?.some((grant) => grant.qos === 0);
+            if (!ready) this.log.warn(`MQTT status subscription failed for ${device.name}: ${error?.message ?? 'no topics granted'}`);
+            onConnectionChange?.(!!ready);
+            resolve(!!ready);
+          });
 
           // Request map data after connection
           this.requestMapDataViaMqtt(device.did, client);
-
-          resolve(true);
         });
 
         client.on('error', (err) => {
           clearTimeout(timeout);
+          onConnectionChange?.(false);
           this.log.warn(`MQTT error: ${err.message}`);
           // Log more details for debugging auth issues
           if (err.message.includes('Not authorized') || err.message.includes('Connection refused')) {
@@ -781,6 +790,7 @@ export class MovaCloudProtocol {
         });
 
         client.on('offline', () => {
+          onConnectionChange?.(false);
           this.log.debug('MQTT client went offline');
         });
 
@@ -793,8 +803,13 @@ export class MovaCloudProtocol {
         });
 
         client.on('close', () => {
+          onConnectionChange?.(false);
           this.log.debug(`MQTT connection closed for ${device.name}`);
-          this.mqttClients.delete(device.did);
+        });
+
+        client.on('end', () => {
+          clearTimeout(timeout);
+          resolve(false);
         });
       });
     } catch (error) {
@@ -847,7 +862,7 @@ export class MovaCloudProtocol {
     };
 
     setTimeout(() => {
-      client.publish(commandTopic, JSON.stringify(actionMessage), { qos: 0 });
+      if (client.connected) client.publish(commandTopic, JSON.stringify(actionMessage), { qos: 0 });
     }, 2000);
   }
 
@@ -975,102 +990,35 @@ export class MovaCloudProtocol {
     return this.cachedRooms.get(did)?.map((room) => ({ ...room })) ?? [];
   }
 
-  /**
-   * Parse device status from MQTT params.
-   * Merges partial updates with cached status to avoid losing values.
-   * Only returns status if state OR status properties are present (to avoid flickering).
-   *
-   * @param did
-   * @param params
-   */
+  /** Merge partial MQTT updates without fetching the entire status on every suction report. */
   private parseStatusFromMqtt(did: string, params: unknown[]): DeviceStatus | null {
-    try {
-      const props = params as Array<{ siid: number; piid: number; value: unknown }>;
+    const props = params as MiotProperty[];
+    const getValue = ({ siid, piid }: MiotProperty): number | undefined => {
+      const value = props.find((prop) => prop.siid === siid && prop.piid === piid)?.value;
+      return typeof value === 'number' ? value : undefined;
+    };
 
-      // Primary state props - these directly indicate vacuum state
-      const primaryStateProps = [
-        { siid: MIOT_PROPERTIES.deviceStatus.siid, piid: MIOT_PROPERTIES.deviceStatus.piid }, // siid=4 piid=1
-        { siid: MIOT_PROPERTIES.operatingMode.siid, piid: MIOT_PROPERTIES.operatingMode.piid }, // siid=2 piid=1
-      ];
+    const cached = this.cachedStatus.get(did);
+    const state = getValue(MIOT_PROPERTIES.operatingMode);
+    const status = getValue(MIOT_PROPERTIES.deviceStatus);
+    const partial = state === undefined && status === undefined;
+    if (partial && !cached) return null;
 
-      // Secondary props that indicate state changes (e.g., fan speed changes during cleaning)
-      const secondaryStateProps = [
-        { siid: MIOT_PROPERTIES.suctionLevel.siid, piid: MIOT_PROPERTIES.suctionLevel.piid }, // siid=4 piid=4
-      ];
+    const newStatus: DeviceStatus = {
+      ...cached,
+      state: state ?? cached?.state ?? MovaState.Unknown,
+      status: status ?? cached?.status ?? MovaStatus.Unknown,
+      battery: getValue(MIOT_PROPERTIES.batteryLevel) ?? cached?.battery ?? 0,
+      fanSpeed: getValue(MIOT_PROPERTIES.suctionLevel) ?? cached?.fanSpeed ?? MovaFanSpeed.Standard,
+      waterFlow: getValue(MIOT_PROPERTIES.waterFlow) ?? cached?.waterFlow ?? MovaWaterFlow.Medium,
+      cleaningMode: getValue(MIOT_PROPERTIES.cleaningMode) ?? cached?.cleaningMode,
+      errorCode: getValue(MIOT_PROPERTIES.deviceFault) ?? cached?.errorCode ?? MovaErrorCode.None,
+    };
+    // Map messages and repeated partial reports shouldn't replay stale state to Matter.
+    if (partial && cached && (Object.keys(newStatus) as (keyof DeviceStatus)[]).every((key) => newStatus[key] === cached[key])) return null;
 
-      const hasPrimaryStateProps = props.some((p) => primaryStateProps.some((r) => r.siid === p.siid && r.piid === p.piid));
-      const hasSecondaryStateProps = props.some((p) => secondaryStateProps.some((r) => r.siid === p.siid && r.piid === p.piid));
-
-      // If we only have secondary props (like fan speed change) but no primary state props,
-      // trigger an immediate poll to get fresh state values since the vacuum likely changed state
-      if (hasSecondaryStateProps && !hasPrimaryStateProps) {
-        this.log.info(`Detected suctionLevel change without state update - triggering status poll for ${did}`);
-        // Trigger poll in background (don't await to avoid blocking MQTT processing)
-        this.getDeviceProperties(did)
-          .then((freshStatus) => {
-            if (freshStatus) {
-              this.log.info(`Poll returned fresh status: state=${freshStatus.state}, status=${freshStatus.status}`);
-              const callback = this.deviceStatusCallbacks.get(did);
-              // eslint-disable-next-line promise/no-callback-in-promise
-              callback?.(freshStatus);
-            }
-            return undefined;
-          })
-          .catch((e) => this.log.debug(`Status poll failed: ${e}`));
-        return null; // Don't return stale cached values - wait for poll result
-      }
-
-      if (!hasPrimaryStateProps && !hasSecondaryStateProps) {
-        // Still update battery in cache if present, but don't trigger status callback
-        const batteryProp = props.find((p) => p.siid === MIOT_PROPERTIES.batteryLevel.siid && p.piid === MIOT_PROPERTIES.batteryLevel.piid);
-        if (batteryProp && typeof batteryProp.value === 'number') {
-          const cached = this.cachedStatus.get(did);
-          if (cached) {
-            cached.battery = batteryProp.value;
-            this.cachedStatus.set(did, cached);
-            this.log.debug(`Updated cached battery to ${batteryProp.value}% (no state change)`);
-          }
-        }
-        return null; // Don't trigger full status update without state/status
-      }
-
-      const getValue = (siid: number, piid: number): unknown => {
-        const prop = props.find((p) => p.siid === siid && p.piid === piid);
-        return prop?.value;
-      };
-
-      // Get cached status or use defaults
-      const cached = this.cachedStatus.get(did) || {
-        state: MovaState.Unknown,
-        status: MovaStatus.Unknown,
-        battery: 0,
-        fanSpeed: MovaFanSpeed.Standard,
-        waterFlow: MovaWaterFlow.Medium,
-        cleaningMode: undefined,
-        errorCode: MovaErrorCode.None,
-      };
-
-      // Merge with cached values - only update if value is present in message
-      const newStatus: DeviceStatus = {
-        state: (getValue(MIOT_PROPERTIES.operatingMode.siid, MIOT_PROPERTIES.operatingMode.piid) as MovaState) ?? cached.state,
-        status: (getValue(MIOT_PROPERTIES.deviceStatus.siid, MIOT_PROPERTIES.deviceStatus.piid) as MovaStatus) ?? cached.status,
-        battery: (getValue(MIOT_PROPERTIES.batteryLevel.siid, MIOT_PROPERTIES.batteryLevel.piid) as number) ?? cached.battery,
-        fanSpeed: (getValue(MIOT_PROPERTIES.suctionLevel.siid, MIOT_PROPERTIES.suctionLevel.piid) as MovaFanSpeed) ?? cached.fanSpeed,
-        waterFlow: (getValue(MIOT_PROPERTIES.waterFlow.siid, MIOT_PROPERTIES.waterFlow.piid) as MovaWaterFlow) ?? cached.waterFlow,
-        cleaningMode: (getValue(MIOT_PROPERTIES.cleaningMode.siid, MIOT_PROPERTIES.cleaningMode.piid) as MovaCleaningMode) ?? cached.cleaningMode,
-        errorCode: (getValue(MIOT_PROPERTIES.deviceFault.siid, MIOT_PROPERTIES.deviceFault.piid) as MovaErrorCode) ?? cached.errorCode,
-      };
-
-      // Update cache
-      this.cachedStatus.set(did, newStatus);
-
-      // Log state/status values for debugging state mapping issues
-      this.log.debug(`Device ${did} raw values: state=${newStatus.state}, status=${newStatus.status}`);
-
-      return newStatus;
-    } catch {
-      return null;
-    }
+    this.cachedStatus.set(did, newStatus);
+    return newStatus;
   }
 
   /**
@@ -1428,6 +1376,7 @@ export class MovaCloudProtocol {
     this.mqttClients.clear();
     this.pendingRequests.clear();
     this.deviceStatusCallbacks.clear();
+    this.roomUpdateCallbacks.clear();
     this.cachedStatus.clear();
     this.cachedRooms.clear();
     this.deviceModels.clear();
