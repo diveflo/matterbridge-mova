@@ -7,7 +7,7 @@ import { expect, it, vi } from 'vitest';
 import { discoverAndRegisterDevices } from '../src/mova.js';
 import { MovaErrorCode, MovaFanSpeed, MovaState, MovaStatus, MovaWaterFlow } from '../src/types.js';
 
-it('accepts real Matter selections and publishes per-room progress on an isolated RVC endpoint', async () => {
+async function withVacuumServer(test: (server: ServerNode) => Promise<void>) {
   const environment = new Environment('MovaTest', Environment.default);
   environment.set(Network, new NetworkSimulator().addHost(1));
   environment.set(StorageService, new MockStorageService(environment));
@@ -19,6 +19,70 @@ it('accepts real Matter selections and publishes per-room progress on an isolate
     basicInformation: { vendorName: 'Test', vendorId: VendorId(0xfff1), productId: 0x8000, productName: 'Mova', serialNumber: '123456789' },
   });
   try {
+    await test(server);
+  } finally {
+    await server.close();
+    await mdns.close();
+  }
+}
+
+it('keeps the S70 running through dock echoes and repairs stale Matter state during a two-room clean', async () => {
+  await withVacuumServer(async (server) => {
+    const log = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const platform = { log, config: {}, registerDevice: (device: RoboticVacuumCleaner) => server.add(device), refreshAfterCommand: vi.fn() };
+    const cloud = { cleanRooms: vi.fn(async () => true) };
+    const device = { did: 'vacuum-1', name: 'S70', model: 'mova.vacuum.s70', mac: '', ownerId: 'owner', online: true };
+    const rooms = Array.from({ length: 5 }, (_, index) => ({ id: index + 1, name: `Room ${index + 1}` }));
+    const charging = {
+      state: MovaState.Charging,
+      status: MovaStatus.Charging,
+      battery: 90,
+      fanSpeed: MovaFanSpeed.Standard,
+      waterFlow: MovaWaterFlow.Medium,
+      errorCode: MovaErrorCode.None,
+    };
+    const cleaning = { ...charging, state: MovaState.ManualCleaning, status: MovaStatus.SegmentCleaning };
+    const registered = await discoverAndRegisterDevices(platform as never, cloud as never, device, rooms, charging);
+    if (!registered) throw new Error('Failed to register test vacuum');
+    const rvc = registered.device;
+    const read = () => ({
+      operationalState: rvc.stateOf(MatterbridgeRvcOperationalStateServer).operationalState,
+      runMode: rvc.stateOf(MatterbridgeRvcRunModeServer).currentMode,
+      charge: rvc.getAttribute('PowerSource', 'batChargeState'),
+    });
+    const dock = { operationalState: 65, runMode: 1, charge: 1 };
+    const running = { operationalState: 1, runMode: 2, charge: 3 };
+    await vi.waitFor(() => expect(read()).toEqual(dock));
+    await rvc.act((agent) => agent.get(MatterbridgeServiceAreaServer).selectAreas({ newAreas: [2, 3] }));
+    await rvc.act((agent) => agent.get(MatterbridgeRvcRunModeServer).changeToMode({ newMode: 2 }));
+    expect(cloud.cleanRooms).toHaveBeenCalledWith('vacuum-1', [2, 3], 1, expect.any(Number), expect.any(Number));
+    registered.updateStatus(charging);
+    await vi.waitFor(() => expect(read()).toEqual(running));
+    expect(platform.refreshAfterCommand.mock.calls[0][1].confirmed()).toBe(false);
+    registered.updateStatus(cleaning);
+    expect(platform.refreshAfterCommand.mock.calls[0][1].confirmed()).toBe(true);
+    registered.updateRooms(rooms);
+    await rvc.setStateOf(MatterbridgeRvcOperationalStateServer, { operationalState: 65 });
+    await rvc.setStateOf(MatterbridgeRvcRunModeServer, { currentMode: 1 });
+    expect(read()).toMatchObject({ operationalState: 65, runMode: 1 });
+    registered.updateStatus({ ...cleaning, battery: 89 });
+    await vi.waitFor(() => expect(read()).toEqual(running));
+    expect(rvc.stateOf(MatterbridgeServiceAreaServer)).toMatchObject({ currentArea: null, selectedAreas: [2, 3] });
+    registered.updateStatus(charging);
+    await vi.waitFor(() => expect(read()).toEqual(dock));
+    cloud.cleanRooms.mockImplementationOnce(async () => {
+      registered.updateStatus(cleaning);
+      return true;
+    });
+    await rvc.act((agent) => agent.get(MatterbridgeRvcRunModeServer).changeToMode({ newMode: 2 }));
+    await vi.waitFor(() => expect(read()).toEqual(running));
+    expect(platform.refreshAfterCommand.mock.calls[1][1].confirmed()).toBe(true);
+    expect(log.error).not.toHaveBeenCalled();
+  });
+});
+
+it('accepts real Matter selections and publishes per-room progress on an isolated RVC endpoint', async () => {
+  await withVacuumServer(async (server) => {
     const log = { info: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const platform = { log, config: {}, registerDevice: (device: RoboticVacuumCleaner) => server.add(device), refreshAfterCommand: vi.fn() };
     const cloud = { startCleaning: vi.fn(async () => true), cleanRooms: vi.fn(async () => true), pauseCleaning: vi.fn(async () => true), resumeCleaning: vi.fn(async () => true) };
@@ -88,8 +152,5 @@ it('accepts real Matter selections and publishes per-room progress on an isolate
     registered.updateRooms([rooms[0]]);
     await vi.waitFor(() => expect(read()).toMatchObject({ selectedAreas: [], progress: [] }));
     expect(log.error).not.toHaveBeenCalled();
-  } finally {
-    await server.close();
-    await mdns.close();
-  }
+  });
 });

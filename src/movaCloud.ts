@@ -437,6 +437,7 @@ export class MovaCloudProtocol {
 
     try {
       // Use cloud command API with get_properties method
+      const beforePoll = this.cachedStatus.get(did);
       const response = await this.sendCloudCommand(did, 'get_properties', props);
 
       // Response can be: array directly, or object with {id, result: array}
@@ -481,6 +482,15 @@ export class MovaCloudProtocol {
         cleanWaterTankStatus: getValue(MIOT_PROPERTIES.cleanWaterTankStatus.siid, MIOT_PROPERTIES.cleanWaterTankStatus.piid) as number | undefined,
         dirtyWaterTankStatus: getValue(MIOT_PROPERTIES.dirtyWaterTankStatus.siid, MIOT_PROPERTIES.dirtyWaterTankStatus.piid) as number | undefined,
       };
+
+      // MQTT can update just one activity field while the request is in flight.
+      // Preserve those transitions in the cache used by later battery-only packets.
+      const latest = this.cachedStatus.get(did);
+      if (latest && latest !== beforePoll) {
+        if (latest.state !== beforePoll?.state && latest.state !== MovaState.Unknown) status.state = latest.state;
+        if (latest.status !== beforePoll?.status && latest.status !== MovaStatus.Unknown) status.status = latest.status;
+        if (latest.errorCode !== beforePoll?.errorCode) status.errorCode = latest.errorCode;
+      }
 
       // Log core status with optional accessory info
       const accessoryInfo = [];

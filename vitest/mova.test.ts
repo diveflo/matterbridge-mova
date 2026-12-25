@@ -49,6 +49,16 @@ const rvcMock = vi.hoisted(() => {
       this.attributes.push({ cluster, attribute, value });
     }
 
+    getAttribute(cluster: string, attribute: string): unknown {
+      return this.lastAttribute(cluster, attribute);
+    }
+
+    async set(values: Record<string, Record<string, unknown>>) {
+      for (const [cluster, attributes] of Object.entries(values)) {
+        for (const [attribute, value] of Object.entries(attributes)) this.setAttribute(cluster[0].toUpperCase() + cluster.slice(1), attribute, value);
+      }
+    }
+
     async execute(command: string, data?: unknown): Promise<void> {
       if (command === 'selectAreas') {
         // The real server validates and writes this value. No plugin handler is needed.
@@ -281,7 +291,8 @@ describe('MOVA robotic vacuum endpoint', () => {
 
     expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.MoppingAfterSweeping, MovaFanSpeed.Max);
     expect(cloud.cleanRooms).not.toHaveBeenCalled();
-    expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
+    expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did, { delayMs: 5000, confirmed: expect.any(Function) });
+    expect(refreshAfterCommand.mock.calls[0][1].confirmed()).toBe(false);
   });
 
   it('exposes suction variants as Matter clean modes', async () => {
@@ -359,7 +370,8 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(endpoint.serviceArea.progress).toEqual([{ areaId: 12, status: 0, totalOperationalTime: null }]);
     registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
     expect(endpoint.serviceArea.progress).toEqual([{ areaId: 12, status: 1, totalOperationalTime: null }]);
-    expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
+    expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did, { delayMs: 5000, confirmed: expect.any(Function) });
+    expect(refreshAfterCommand.mock.calls[0][1].confirmed()).toBe(true);
   });
 
   it('does not invent a current room from selection order', async () => {
@@ -476,6 +488,50 @@ describe('MOVA robotic vacuum endpoint', () => {
 
     expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Running);
     expect(endpoint.lastAttribute('RvcRunMode', 'currentMode')).toBe(2);
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(3);
+  });
+
+  it('clears the charging flag on a segment report even with a stale dock state or missing battery', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    registered.updateStatus(status({ state: MovaState.Charging, status: MovaStatus.SegmentCleaning, battery: 0 }));
+    expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Running);
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(3);
+    expect(endpoint.lastAttribute('PowerSource', 'batPercentRemaining')).toBe(174);
+  });
+
+  it('allows the scheduled verification to restore charging if the robot never left', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(0);
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    now.mockReturnValue(4999);
+    registered.updateStatus(status());
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(3);
+    now.mockReturnValue(5000);
+    registered.updateStatus(status());
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(1);
+    expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Charging);
+  });
+
+  it('surfaces a dock fault immediately during start', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    registered.updateStatus(status({ errorCode: MovaErrorCode.MainBrushJammed }));
+    expect(endpoint.lastAttribute('RvcOperationalState', 'operationalError')).toEqual({ errorStateId: RvcOperationalState.Stuck });
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(1);
+  });
+
+  it('retries a rejected Matter transaction on the next identical cleaning report', async () => {
+    const { registered, endpoint, log } = await createRegisteredVacuum();
+    const cleaning = status({ state: MovaState.ManualCleaning, status: MovaStatus.SegmentCleaning });
+    vi.spyOn(endpoint, 'set').mockRejectedValueOnce(new Error('busy'));
+    registered.updateStatus(cleaning);
+    await waitForCommandSideEffects();
+    expect(log.error).toHaveBeenCalledWith(`Failed to update RVC state for ${movaDevice.name}: Error: busy`);
+    expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Charging);
+    registered.updateStatus(cleaning);
+    await waitForCommandSideEffects();
+    expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Running);
+    expect(log.info).toHaveBeenCalledWith(expect.stringContaining('Matter endpoint operationalState=Running(1), runMode=Cleaning(2), batChargeState=3'));
   });
 
   it('keeps run mode cleaning when MOVA reports a generic cleaning status with a stale paused state', async () => {
@@ -538,7 +594,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('keeps MQTT progress when the start command acknowledgement arrives later', async () => {
-    const { registered, endpoint, cloud } = await createRegisteredVacuum();
+    const { registered, endpoint, cloud, refreshAfterCommand } = await createRegisteredVacuum();
     await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
     cloud.cleanRooms.mockImplementationOnce(async () => {
       registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
@@ -546,6 +602,11 @@ describe('MOVA robotic vacuum endpoint', () => {
     });
     await endpoint.execute('changeToMode', { request: { newMode: 2 } });
     expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] });
+    // The command server commits these two attributes after the handler returns.
+    expect(refreshAfterCommand.mock.calls[0][1].confirmed()).toBe(false);
+    endpoint.setAttribute('RvcOperationalState', 'operationalState', RvcOperationalState.Running);
+    endpoint.setAttribute('RvcRunMode', 'currentMode', 2);
+    expect(refreshAfterCommand.mock.calls[0][1].confirmed()).toBe(true);
   });
 
   it('keeps the last reported room across partial updates, clears unknown IDs and never assumes a route', async () => {

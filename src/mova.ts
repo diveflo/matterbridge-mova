@@ -9,7 +9,7 @@ import { RoboticVacuumCleaner } from 'matterbridge/devices';
 import { MatterbridgeServiceAreaServer } from 'matterbridge/behaviors';
 
 import { RoomProgress, serviceAreas, type AreaReport } from './serviceArea.js';
-import type { MovaPlatform } from './platform.js';
+import type { CommandVerification, MovaPlatform } from './platform.js';
 import type { MovaCloudProtocol } from './movaCloud.js';
 import type { MovaDevice, DeviceStatus, RoomInfo } from './types.js';
 import { MovaState, MovaStatus, MovaCleaningMode } from './types.js';
@@ -42,6 +42,9 @@ export interface MovaVacuumDevice {
 }
 
 type MatterCommandData = Record<string, unknown>;
+
+// MOVA can acknowledge Start before its status leaves the dock.
+const START_REFRESH_DELAY_MS = 5_000;
 
 function asCommandData(value: unknown): MatterCommandData | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as MatterCommandData) : undefined;
@@ -121,6 +124,8 @@ export async function discoverAndRegisterDevices(
   let trackedOperationalState = initialOperationalState;
   let trackedError: number | null | undefined = undefined; // undefined = not yet set
   let latestStatus: DeviceStatus | undefined;
+  let awaitingDepartureUntil = 0;
+  let commandPending = false;
 
   // Matterbridge validates SelectAreas and commits the selection in its own transaction.
   // Read the accepted value instead of writing to the cluster from the command handler.
@@ -134,17 +139,26 @@ export async function discoverAndRegisterDevices(
     rvc.setStateOf(MatterbridgeServiceAreaServer, report).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
   }
 
-  async function runOptimisticCloudCommand(description: string, command: () => Promise<boolean>, rollback: () => void, onSuccess: () => AreaReport | undefined): Promise<void> {
+  async function runOptimisticCloudCommand(
+    description: string,
+    command: () => Promise<boolean>,
+    rollback: () => void,
+    onSuccess: () => AreaReport | undefined,
+    verification?: CommandVerification,
+  ): Promise<void> {
+    commandPending = true;
     try {
       const success = await command();
       if (success) {
         publishAreas(onSuccess());
-        platform.refreshAfterCommand(device.did);
+        platform.refreshAfterCommand(device.did, verification);
         return;
       }
       log.warn(`${description} failed; reverting optimistic Matter state`);
     } catch (error) {
       log.error(`${description} failed: ${error}`);
+    } finally {
+      commandPending = false;
     }
 
     try {
@@ -187,6 +201,7 @@ export async function discoverAndRegisterDevices(
 
       if (newMode === RvcRunModeValue.Idle) {
         // Idle - Stop cleaning
+        awaitingDepartureUntil = 0;
         const previousRunMode = trackedRunMode;
         const previousOperationalState = trackedOperationalState;
 
@@ -217,11 +232,13 @@ export async function discoverAndRegisterDevices(
 
         trackedRunMode = RvcRunModeValue.Cleaning;
         trackedOperationalState = RvcOperationalStateValue.Running;
+        awaitingDepartureUntil = Date.now() + START_REFRESH_DELAY_MS;
 
         await runOptimisticCloudCommand(
           `Start cleaning for ${device.name}`,
           () => (!cleanWholeHome ? cloud.cleanRooms(device.did, targetAreas, 1, movaCleanMode, movaFanSpeed) : cloud.startCleaning(device.did, movaCleanMode, movaFanSpeed)),
           () => {
+            awaitingDepartureUntil = 0;
             trackedRunMode = previousRunMode;
             rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
             trackedOperationalState = previousOperationalState;
@@ -233,7 +250,18 @@ export async function discoverAndRegisterDevices(
             if (latestStatus && latestStatus !== beforeStart) {
               return roomProgress.update(latestStatus, trackedRunMode, trackedOperationalState, trackedError != null, targetAreas) ?? pending;
             }
+            awaitingDepartureUntil = Date.now() + START_REFRESH_DELAY_MS;
+            rvc.setAttribute('PowerSource', 'batChargeState', BatChargeState.IsNotCharging, log);
             return pending;
+          },
+          {
+            delayMs: START_REFRESH_DELAY_MS,
+            confirmed: () =>
+              latestStatus !== beforeStart &&
+              trackedOperationalState === RvcOperationalStateValue.Running &&
+              trackedRunMode === RvcRunModeValue.Cleaning &&
+              rvc.getAttribute('RvcOperationalState', 'operationalState') === trackedOperationalState &&
+              rvc.getAttribute('RvcRunMode', 'currentMode') === trackedRunMode,
           },
         );
       } else if (newMode === RvcRunModeValue.Mapping) {
@@ -266,6 +294,7 @@ export async function discoverAndRegisterDevices(
     log.info(`Pause command for ${device.name}`);
     const success = await cloud.pauseCleaning(device.did);
     if (success) {
+      awaitingDepartureUntil = 0;
       // Set run mode to Idle and operational state to Paused
       trackedRunMode = RvcRunModeValue.Idle;
       rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
@@ -293,6 +322,7 @@ export async function discoverAndRegisterDevices(
   // Acts as a stop operation: stops cleaning first, then sends vacuum home
   rvc.addCommandHandler('goHome', async () => {
     log.info(`GoHome command for ${device.name} - stopping cleaning and returning to dock`);
+    awaitingDepartureUntil = 0;
 
     const previousRunMode = trackedRunMode;
     const previousOperationalState = trackedOperationalState;
@@ -326,27 +356,30 @@ export async function discoverAndRegisterDevices(
    * @param status
    */
   function updateStatus(status: DeviceStatus): void {
-    latestStatus = status;
     const newOperationalState = getOperationalStateFromMova(status.state, status.status);
     const newRunMode = getRunModeFromMova(status.state, status.status);
     const newError = getOperationalErrorFromMova(status.errorCode);
+    const charging =
+      newOperationalState === RvcOperationalStateValue.Charging || (newOperationalState === RvcOperationalStateValue.Docked && status.status === MovaStatus.ChargingComplete);
+    if (charging && newError === null && status.state !== MovaState.Error && Date.now() < awaitingDepartureUntil) {
+      log.debug(`Ignoring stale charging report during start for ${device.name}`);
+      return;
+    }
+    awaitingDepartureUntil = 0;
+    latestStatus = status;
     const report = roomProgress.update(status, newRunMode, newOperationalState, newError !== null, selection());
     publishAreas(report);
-    log.info(
-      `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status}, currentArea=${status.currentArea ?? 'null'} -> Matter operationalState=${operationalStateName(newOperationalState)}(${newOperationalState}), runMode=${runModeName(newRunMode)}(${newRunMode}), currentArea=${report?.currentArea ?? 'null'}`,
-    );
-
-    if (newOperationalState !== trackedOperationalState) {
-      log.info(`Operational state: ${trackedOperationalState} -> ${newOperationalState} (state=${status.state}, status=${status.status})`);
-      trackedOperationalState = newOperationalState;
-      rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
+    // The command server also writes these attributes. An optimistic local value
+    // alone cannot tell us what controllers actually see after a transaction.
+    const patch: Record<string, Record<string, number>> = {};
+    const changed = newOperationalState !== trackedOperationalState || newRunMode !== trackedRunMode;
+    const outOfSync = newOperationalState !== rvc.getAttribute('RvcOperationalState', 'operationalState') || newRunMode !== rvc.getAttribute('RvcRunMode', 'currentMode');
+    if (changed || (!commandPending && outOfSync)) {
+      patch.rvcOperationalState = { operationalState: newOperationalState };
+      patch.rvcRunMode = { currentMode: newRunMode };
     }
-
-    if (newRunMode !== trackedRunMode) {
-      log.info(`Run mode: ${trackedRunMode} -> ${newRunMode} (state=${status.state}, status=${status.status})`);
-      trackedRunMode = newRunMode;
-      rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-    }
+    trackedOperationalState = newOperationalState;
+    trackedRunMode = newRunMode;
 
     // Update error state (Matter requires operationalError to always be set)
     if (newError !== trackedError) {
@@ -356,30 +389,26 @@ export async function discoverAndRegisterDevices(
       rvc.setAttribute('RvcOperationalState', 'operationalError', { errorStateId }, log);
     }
 
-    // Update battery level and charging state (skip 0% - likely from partial MQTT update without battery data)
-    if (status.battery > 0) {
-      try {
-        rvc.setAttribute('PowerSource', 'batPercentRemaining', status.battery * 2, log); // Matter uses 0-200
-
-        // Set charging state based on MovaState AND MovaStatus
-        // Device may report state=DustBagDryingPaused but status=Charging
-        let chargeState: number = BatChargeState.Unknown;
-        const isCharging = status.state === MovaState.Charging || status.status === MovaStatus.Charging;
-        const isChargingComplete = status.status === MovaStatus.ChargingComplete;
-
-        if (isCharging || isChargingComplete) {
-          chargeState = status.battery >= 100 ? BatChargeState.IsAtFullCharge : BatChargeState.IsCharging;
-        } else if ((status.state === MovaState.Idle || status.state === MovaState.Dormant || status.state === MovaState.Sleeping) && status.battery >= 100) {
-          chargeState = BatChargeState.IsAtFullCharge;
-        } else {
-          chargeState = BatChargeState.IsNotCharging;
-        }
-        rvc.setAttribute('PowerSource', 'batChargeState', chargeState, log);
-        log.debug(`Battery: ${status.battery}%, state: ${status.state}, status: ${status.status}, chargeState: ${chargeState}`);
-      } catch {
-        // PowerSource may not be available
-      }
+    // Partial MQTT packets can lack a percentage or carry one stale dock field.
+    // Never advertise a charging battery while the RVC is running.
+    if (status.battery > 0 || newOperationalState === RvcOperationalStateValue.Running || charging) {
+      const full = status.battery >= 100 && (charging || newOperationalState === RvcOperationalStateValue.Docked);
+      patch.powerSource = { batChargeState: full ? BatChargeState.IsAtFullCharge : charging ? BatChargeState.IsCharging : BatChargeState.IsNotCharging };
+      if (status.battery > 0) patch.powerSource.batPercentRemaining = status.battery * 2;
     }
+
+    // Apply the run and battery attributes in a single Matter transaction.
+    rvc
+      .set(patch)
+      .then(() => {
+        const operational = rvc.getAttribute('RvcOperationalState', 'operationalState');
+        const mode = rvc.getAttribute('RvcRunMode', 'currentMode');
+        const charge = rvc.getAttribute('PowerSource', 'batChargeState');
+        return log.info(
+          `Status for ${device.name}: MOVA state=${status.state}, status=${status.status} -> Matter endpoint operationalState=${operationalStateName(operational)}(${operational}), runMode=${runModeName(mode)}(${mode}), batChargeState=${charge}, currentArea=${rvc.stateOf(MatterbridgeServiceAreaServer).currentArea ?? 'null'}`,
+        );
+      })
+      .catch((error) => log.error(`Failed to update RVC state for ${device.name}: ${error}`));
 
     if (status.cleaningMode !== undefined) {
       const newCleanMode = movaToRvcCleanMode(status.cleaningMode, status.fanSpeed);

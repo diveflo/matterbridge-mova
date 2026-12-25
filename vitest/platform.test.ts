@@ -416,6 +416,42 @@ describe('MOVA platform lifecycle', () => {
     expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps one delayed start verification across MQTT reconnects without delaying live status', async () => {
+    const { platform, cloud } = createPlatform();
+    (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+    (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
+    await platform.onConfigure();
+    const connectionChanged = cloud.connectMqtt.mock.calls[0][1];
+    connectionChanged(true);
+    platform.refreshAfterCommand(cloudDevice.did, { delayMs: 5000, confirmed: () => false });
+    await vi.advanceTimersByTimeAsync(2000);
+    connectionChanged(false);
+    connectionChanged(true);
+    cloud.onDeviceStatus.mock.calls[0][1](activeStatus);
+    expect(discoveredDevice.updateStatus).toHaveBeenCalledWith(activeStatus);
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(cloud.getDeviceProperties).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledExactlyOnceWith(cloudDevice.did);
+    await vi.advanceTimersByTimeAsync(899_999);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+  });
+
+  it('skips the start poll when MQTT has confirmed cleaning and keeps the normal interval', async () => {
+    const { platform, cloud } = createPlatform();
+    (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+    (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
+    await platform.onConfigure();
+    cloud.connectMqtt.mock.calls[0][1](true);
+    const confirmed = vi.fn(() => true);
+    platform.refreshAfterCommand(cloudDevice.did, { delayMs: 5000, confirmed });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(confirmed).toHaveBeenCalledOnce();
+    expect(cloud.getDeviceProperties).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(900_000);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+  });
+
   it('uses polling when MQTT is unavailable and repairs a missing device timer', async () => {
     const { platform, cloud, log } = createPlatform({ refreshInterval: 120 });
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);

@@ -78,6 +78,6 @@ Example:
 
 ### Status updates
 
-Each vacuum receives live updates over MQTT. While subscribed, the plugin checks the cloud every 15 minutes, even during cleaning. After a successful vacuum command from Matter, it also requests an immediate status update.
+Each vacuum receives live updates over MQTT. While subscribed, the plugin checks the cloud every 15 minutes, even during cleaning. After a successful start, the plugin allows five seconds for the robot to leave the dock and checks the cloud once if MQTT hasn't confirmed cleaning. Live cleaning and fault reports still apply immediately. Other successful vacuum commands trigger an immediate check.
 
 If MQTT disconnects or the broker rejects all status subscriptions, the plugin polls every 15 seconds during active tasks (including washing and drying) and uses `refreshInterval` while idle. It returns to 15-minute checks when the subscription recovers.

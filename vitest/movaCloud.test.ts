@@ -245,6 +245,32 @@ describe('MOVA MQTT status updates', () => {
     expect(getStatus).not.toHaveBeenCalled();
     await cloud.disconnect();
   });
+
+  it('keeps a segment clean received during a slower charging poll, including for the next partial MQTT packet', async () => {
+    const { cloud, client, result } = await startMqtt();
+    client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    await result;
+    const publish = vi.fn();
+    cloud.onDeviceStatus('vacuum-1', publish);
+    const report = (...params: unknown[]) => client.emit('message', '/status/vacuum-1/', Buffer.from(JSON.stringify({ data: { params } })));
+    const dock = [prop(2, 1, MovaState.Charging), prop(4, 1, MovaStatus.Charging)];
+    report(...dock);
+    (cloud as any).sendCloudCommand = vi.fn(async () => [...dock, prop(3, 1, 90)]);
+    const poll = cloud.getDeviceProperties('vacuum-1');
+    report(prop(2, 1, MovaState.ManualCleaning), prop(4, 1, MovaStatus.SegmentCleaning));
+    const cleaning = { state: MovaState.ManualCleaning, status: MovaStatus.SegmentCleaning };
+    await expect(poll).resolves.toMatchObject({ ...cleaning, battery: 90 });
+    report(prop(3, 1, 89));
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ ...cleaning, battery: 89 }));
+
+    // The second MQTT transition includes only the state. The poll supplies the status.
+    report(...dock);
+    (cloud as any).sendCloudCommand.mockResolvedValueOnce([prop(2, 1, MovaState.Charging), prop(4, 1, MovaStatus.SegmentCleaning)]);
+    const partial = cloud.getDeviceProperties('vacuum-1');
+    report(prop(2, 1, MovaState.ManualCleaning));
+    await expect(partial).resolves.toMatchObject(cleaning);
+    await cloud.disconnect();
+  });
 });
 
 describe('MOVA cloud request safety', () => {

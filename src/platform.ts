@@ -25,6 +25,11 @@ const STORAGE_KEYS = {
   rooms: (did: string) => `rooms_${did}`,
 } as const;
 
+export interface CommandVerification {
+  delayMs: number;
+  confirmed: () => boolean;
+}
+
 // Adaptive polling configuration
 const POLLING_INTERVALS = {
   // MQTT delivers live updates. Periodically reconcile with the cloud.
@@ -64,7 +69,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
   // A null timer means the poll is in flight and must not be duplicated.
   private devicePollingTimers = new Map<string, NodeJS.Timeout | null>();
   private mqttConnected = new Set<string>();
-  private pendingCommandRefresh = new Set<string>();
+  private pendingCommandRefresh = new Map<string, { due: number; confirmed?: () => boolean }>();
   private refreshInterval: number;
   private lastDeviceState: Map<string, MovaState> = new Map(); // Track state for adaptive polling
   private pollingStopped = false;
@@ -331,10 +336,10 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     return Math.max(this.refreshInterval, POLLING_INTERVALS.idle);
   }
 
-  /** Refresh once after the complete Matter command, including any setup actions. */
-  refreshAfterCommand(did: string): void {
+  /** Refresh once after a command unless live telemetry has already confirmed it. */
+  refreshAfterCommand(did: string, verification?: CommandVerification): void {
     if (this.pollingStopped || !this.devices.has(did)) return;
-    this.pendingCommandRefresh.add(did);
+    this.pendingCommandRefresh.set(did, { due: Date.now() + (verification?.delayMs ?? 0), confirmed: verification?.confirmed });
     this.scheduleDevicePoll(did);
   }
 
@@ -345,13 +350,16 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     if (existingTimer === null) return; // The running poll will schedule the next one.
     if (existingTimer) clearTimeout(existingTimer);
 
-    const intervalSeconds = this.pendingCommandRefresh.has(did) ? 0 : this.pollInterval(did);
+    // Keep the original deadline across reconnects and any poll already in flight.
+    const refresh = this.pendingCommandRefresh.get(did);
+    const delayMs = refresh ? Math.max(0, refresh.due - Date.now()) : this.pollInterval(did) * 1000;
     const timer = setTimeout(async () => {
       if (this.pollingStopped) return;
       this.devicePollingTimers.set(did, null);
       this.pendingCommandRefresh.delete(did);
 
       try {
+        if (refresh?.confirmed?.()) return;
         const status = await this.cloud.getDeviceProperties(did);
         if (this.pollingStopped || this.pendingCommandRefresh.has(did)) return;
         if (status) {
@@ -367,7 +375,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
         this.devicePollingTimers.delete(did);
         this.scheduleDevicePoll(did);
       }
-    }, intervalSeconds * 1000);
+    }, delayMs);
 
     this.devicePollingTimers.set(did, timer);
   }
