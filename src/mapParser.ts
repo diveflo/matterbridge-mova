@@ -158,7 +158,7 @@ function parseSegmentInfo(value: unknown): RoomInfo[] {
       name = count === 1 ? typeName : `${typeName} ${count}`;
     }
 
-    rooms.push({ id, name, floorId: roomType });
+    rooms.push({ id, name, roomType });
   }
 
   return rooms;

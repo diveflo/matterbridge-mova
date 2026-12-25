@@ -9,18 +9,25 @@ The plugin exposes supported MOVA robots as Matter 1.4 Robotic Vacuum Cleaner de
 - MOVAhome cloud login.
 - Automatic discovery of MOVA robot vacuums.
 - Matter RVC support for run mode, clean mode, suction variants, operational state, battery, and service areas.
-- Room cleaning through the Matter ServiceArea cluster.
+- Room selection and per-room progress through the Matter Service Area cluster.
 - Suction selection through exposed Matter clean modes where the controller supports them.
 - Configurable behavior for Apple Home's combined Vacuum & Mop mode.
 - Dynamic cloud command routing through each robot's `bindDomain`.
 - MQTT status updates with cloud polling fallback.
 
+## Room progress
+
+Select one room in Apple Home and start cleaning. The plugin marks the room as operating once MOVA reports cleaning. If MOVA confirms a segment clean and has supplied no position, the plugin infers the current room from that single target. A reported position takes priority. The text and room indicators shown in Home depend on the controller.
+
+An empty selection means unrestricted cleaning. During multi-room and whole-home runs, the plugin never guesses the cleaning order. It needs room telemetry to identify the active room. Live tracking from MOVA map coordinates is still unavailable.
+
 ## Known Limitations
 
-- Live "currently cleaning room" progress is not implemented yet. Matterbridge exposes room selection, but `ServiceArea.currentArea` may remain empty or stale during multi-room cleaning.
 - Model support is intentionally broad (`mova.vacuum.*`) but has currently only been tested on a S70 Roller.
 
 ## Installation
+
+Use Matterbridge **3.10.12 or later** for Service Area progress reporting.
 
 You can get the plugin via the Matterbridge UI from npm:
 

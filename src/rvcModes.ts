@@ -46,8 +46,6 @@ export const RvcRunModeValue = {
   Mapping: 3,
 } as const;
 
-export const SERVICE_AREA_ROOM_TYPE = 0;
-
 export const RVC_RUN_MODES = [
   { label: 'Idle', mode: RvcRunModeValue.Idle, modeTags: [{ value: RvcRunModeTag.Idle }] },
   { label: 'Cleaning', mode: RvcRunModeValue.Cleaning, modeTags: [{ value: RvcRunModeTag.Cleaning }] },

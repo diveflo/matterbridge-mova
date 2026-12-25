@@ -73,8 +73,8 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     super(matterbridge, log, config);
 
     // Verify Matterbridge version
-    if (this.verifyMatterbridgeVersion === undefined || typeof this.verifyMatterbridgeVersion !== 'function' || !this.verifyMatterbridgeVersion('3.4.0')) {
-      throw new Error(`This plugin requires Matterbridge version >= "3.4.0". Please update Matterbridge from ${this.matterbridge.matterbridgeVersion} to the latest version.`);
+    if (this.verifyMatterbridgeVersion === undefined || typeof this.verifyMatterbridgeVersion !== 'function' || !this.verifyMatterbridgeVersion('3.10.12')) {
+      throw new Error(`This plugin requires Matterbridge version >= "3.10.12". Please update Matterbridge from ${this.matterbridge.matterbridgeVersion} to the latest version.`);
     }
 
     // Initialize cloud protocol
@@ -207,10 +207,11 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
         return [];
       }
       const key = STORAGE_KEYS.rooms(did);
-      const cached = await this.context.get<RoomInfo[]>(key);
+      const cached = await this.context.get<(RoomInfo & { floorId?: number })[]>(key);
       if (cached && Array.isArray(cached) && cached.length > 0) {
         this.log.info(`Loaded ${cached.length} cached rooms from storage for ${did}`);
-        return cached;
+        // Older versions stored MOVA room types in floorId.
+        return cached.map(({ floorId, ...room }) => (floorId === undefined ? room : { ...room, roomType: room.roomType ?? floorId }));
       }
     } catch (error) {
       this.log.debug(`Failed to load cached rooms: ${error}`);

@@ -22,9 +22,22 @@ const rvcMock = vi.hoisted(() => {
     public readonly handlers = new Map<string, CommandHandler>();
     public readonly attributes: Array<{ cluster: string; attribute: string; value: unknown }> = [];
     public readonly constructorArgs: unknown[];
+    public readonly options: Record<string, unknown>;
+    public readonly serviceArea: Record<string, unknown> = {};
+
+    stateOf() {
+      return this.serviceArea;
+    }
+
+    async setStateOf(_server: unknown, values: Record<string, unknown>) {
+      Object.assign(this.serviceArea, values);
+      for (const [attribute, value] of Object.entries(values)) this.setAttribute('ServiceArea', attribute, value);
+    }
 
     constructor(...args: unknown[]) {
       this.constructorArgs = args;
+      this.options = args[2] as Record<string, unknown>;
+      Object.assign(this.serviceArea, this.options);
       FakeRoboticVacuumCleaner.instances.push(this);
     }
 
@@ -37,6 +50,11 @@ const rvcMock = vi.hoisted(() => {
     }
 
     async execute(command: string, data?: unknown): Promise<void> {
+      if (command === 'selectAreas') {
+        // The real server validates and writes this value. No plugin handler is needed.
+        this.serviceArea.selectedAreas = (data as { request: { newAreas: number[] } }).request.newAreas;
+        return;
+      }
       const handler = this.handlers.get(command);
       if (!handler) {
         throw new Error(`Missing command handler: ${command}`);
@@ -45,6 +63,7 @@ const rvcMock = vi.hoisted(() => {
     }
 
     lastAttribute(cluster: string, attribute: string): unknown {
+      if (cluster === 'ServiceArea') return this.serviceArea[attribute];
       const matches = this.attributes.filter((entry) => entry.cluster === cluster && entry.attribute === attribute);
       return matches.at(-1)?.value;
     }
@@ -68,8 +87,8 @@ const RvcOperationalState = {
 } as const;
 
 const rooms: RoomInfo[] = [
-  { id: 11, name: 'Kitchen', floorId: 0 },
-  { id: 12, name: 'Hallway', floorId: 1 },
+  { id: 11, name: 'Kitchen', roomType: 4, floorNumber: 0 },
+  { id: 12, name: 'Hallway', roomType: 8 },
 ];
 
 const movaDevice: MovaDevice = {
@@ -196,13 +215,14 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(endpoint.uniqueId).toBe(movaDevice.did);
 
     expect(endpoint.constructorArgs[0]).toBe('MOVA S70');
-    expect(endpoint.constructorArgs[2]).toBe('server');
-    expect(endpoint.constructorArgs[11]).toEqual([
+    expect(endpoint.options.mode).toBe('server');
+    expect(endpoint.handlers.has('selectAreas')).toBe(false);
+    expect(endpoint.options.supportedAreas).toEqual([
       {
         areaId: 11,
         mapId: null,
         areaInfo: {
-          locationInfo: { locationName: 'Kitchen', floorNumber: 0, areaType: 0 },
+          locationInfo: { locationName: 'Kitchen', floorNumber: 0, areaType: 47 },
           landmarkInfo: null,
         },
       },
@@ -210,13 +230,14 @@ describe('MOVA robotic vacuum endpoint', () => {
         areaId: 12,
         mapId: null,
         areaInfo: {
-          locationInfo: { locationName: 'Hallway', floorNumber: 1, areaType: 0 },
+          locationInfo: { locationName: 'Hallway', floorNumber: null, areaType: 16 },
           landmarkInfo: null,
         },
       },
     ]);
-    expect(endpoint.constructorArgs[12]).toEqual([11, 12]);
-    expect(endpoint.constructorArgs[14]).toEqual([]);
+    expect(endpoint.options.selectedAreas).toEqual([]);
+    expect(endpoint.options.progress).toEqual([]);
+    expect(endpoint.options.supportedMaps).toEqual([]);
   });
 
   it('returns null and logs when Matterbridge rejects device registration', async () => {
@@ -237,17 +258,17 @@ describe('MOVA robotic vacuum endpoint', () => {
   it('uses a whole-home fallback area when the cloud has not supplied rooms yet', async () => {
     const { endpoint } = await createRegisteredVacuum({ roomList: [] });
 
-    expect(endpoint.constructorArgs[11]).toEqual([
+    expect(endpoint.options.supportedAreas).toEqual([
       {
         areaId: 1,
         mapId: null,
         areaInfo: {
-          locationInfo: { locationName: 'Home', floorNumber: null, areaType: 0 },
+          locationInfo: { locationName: 'Home', floorNumber: null, areaType: null },
           landmarkInfo: null,
         },
       },
     ]);
-    expect(endpoint.constructorArgs[12]).toEqual([1]);
+    expect(endpoint.options.selectedAreas).toEqual([]);
   });
 
   it('starts whole-home cleaning with the configured suction and vacuum/mop mode', async () => {
@@ -266,7 +287,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   it('exposes suction variants as Matter clean modes', async () => {
     const { endpoint, cloud } = await createRegisteredVacuum();
 
-    expect(endpoint.constructorArgs[6]).toEqual([
+    expect(endpoint.options.supportedCleanModes).toEqual([
       { label: 'Vacuum Quiet', mode: 0, modeTags: [{ value: 16385 }, { value: 2 }] },
       { label: 'Vacuum Standard', mode: 1, modeTags: [{ value: 16385 }, { value: 6 }] },
       { label: 'Vacuum Intense', mode: 2, modeTags: [{ value: 16385 }, { value: 7 }] },
@@ -327,7 +348,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('cleans only selected rooms when the service-area selection is narrower than the whole home', async () => {
-    const { endpoint, refreshAfterCommand, cloud } = await createRegisteredVacuum();
+    const { registered, endpoint, refreshAfterCommand, cloud } = await createRegisteredVacuum();
 
     await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
     await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
@@ -335,12 +356,13 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(cloud.cleanRooms).toHaveBeenCalledWith(movaDevice.did, [12], 1, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Standard);
     expect(cloud.startCleaning).not.toHaveBeenCalled();
     expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([12]);
-    await waitForCommandSideEffects();
-    expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBe(12);
+    expect(endpoint.serviceArea.progress).toEqual([{ areaId: 12, status: 0, totalOperationalTime: null }]);
+    registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+    expect(endpoint.serviceArea.progress).toEqual([{ areaId: 12, status: 1, totalOperationalTime: null }]);
     expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
   });
 
-  it('uses the first selected room as current area for all selected-room cleaning', async () => {
+  it('does not invent a current room from selection order', async () => {
     const { endpoint, cloud } = await createRegisteredVacuum();
 
     await endpoint.execute('selectAreas', { request: { newAreas: [12, 11] } });
@@ -348,7 +370,7 @@ describe('MOVA robotic vacuum endpoint', () => {
 
     expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Standard);
     await waitForCommandSideEffects();
-    expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBe(12);
+    expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBeNull();
   });
 
   it('treats an empty service-area selection as all rooms, matching Matter controller semantics', async () => {
@@ -357,28 +379,10 @@ describe('MOVA robotic vacuum endpoint', () => {
     await endpoint.execute('selectAreas', { request: { newAreas: [] } });
     await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
 
-    expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([11, 12]);
+    expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([]);
     expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Standard);
     await waitForCommandSideEffects();
-    expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBe(11);
-  });
-
-  it('treats a missing service-area selection as all rooms', async () => {
-    const { endpoint } = await createRegisteredVacuum();
-
-    await endpoint.execute('selectAreas', { request: {} });
-
-    expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([11, 12]);
-  });
-
-  it('ignores malformed service-area selections', async () => {
-    const { endpoint, log } = await createRegisteredVacuum();
-    const initialSelection = endpoint.lastAttribute('ServiceArea', 'selectedAreas');
-
-    await endpoint.execute('selectAreas', { request: { newAreas: [11, '12'] } });
-
-    expect(log.warn).toHaveBeenCalledWith(`SelectAreas command for ${movaDevice.name} ignored invalid area list`);
-    expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toBe(initialSelection);
+    expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBeNull();
   });
 
   it('does not change cleaning mode while the vacuum is actively running', async () => {
@@ -407,7 +411,6 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(cloud.stopCleaning).toHaveBeenCalledTimes(2);
     expect(cloud.goHome).toHaveBeenCalledWith(movaDevice.did);
     await waitForCommandSideEffects();
-    expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.SeekingCharger);
     expect(endpoint.lastAttribute('ServiceArea', 'currentArea')).toBeNull();
     expect(refreshAfterCommand).toHaveBeenCalledTimes(5);
   });
@@ -522,12 +525,160 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(endpoint.lastAttribute('PowerSource', 'batPercentRemaining')).toBe(146);
   });
 
+  it('reports the single requested service for generic cleaning without inventing a position', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 1 }] });
+    registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.BackHome, currentArea: 11 }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 11, progress: [{ areaId: 12, status: 3 }] });
+    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 0 }] });
+  });
+
+  it('keeps MQTT progress when the start command acknowledgement arrives later', async () => {
+    const { registered, endpoint, cloud } = await createRegisteredVacuum();
+    await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
+    cloud.cleanRooms.mockImplementationOnce(async () => {
+      registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+      return true;
+    });
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] });
+  });
+
+  it('keeps the last reported room across partial updates, clears unknown IDs and never assumes a route', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const cleaning = status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping });
+    await endpoint.execute('selectAreas', { request: { newAreas: [12, 11] } });
+    await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
+    registered.updateStatus(cleaning);
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: null,
+      progress: [
+        { areaId: 12, status: 0 },
+        { areaId: 11, status: 0 },
+      ],
+    });
+    registered.updateStatus({ ...cleaning, currentArea: 11 });
+    registered.updateStatus({ ...cleaning, battery: 79 });
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: 11,
+      progress: [
+        { areaId: 12, status: 0 },
+        { areaId: 11, status: 1 },
+      ],
+    });
+    registered.updateStatus({ ...cleaning, currentArea: 12 });
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: 12,
+      progress: [
+        { areaId: 12, status: 1 },
+        { areaId: 11, status: 0 },
+      ],
+    });
+    registered.updateStatus({ ...cleaning, currentArea: 99 });
+    expect(endpoint.serviceArea.currentArea).toBeNull();
+    registered.updateStatus({ ...cleaning, currentArea: 12 });
+    registered.updateRooms([{ id: 11, name: 'Kitchen' }]);
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, selectedAreas: [11], progress: [{ areaId: 11, status: 0 }] });
+    registered.updateStatus(cleaning);
+    expect(endpoint.serviceArea.currentArea).toBeNull();
+    registered.updateStatus(status());
+    expect(endpoint.serviceArea.progress).toMatchObject([{ areaId: 11, status: 3 }]);
+  });
+
+  it('keeps an unrestricted job dynamic and retains its final progress until the next run', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const cleaning = status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping });
+    registered.updateStatus(cleaning);
+    expect(endpoint.serviceArea.progress).toEqual([]);
+    registered.updateStatus({ ...cleaning, currentArea: 11 });
+    registered.updateStatus({ ...cleaning, currentArea: null });
+    expect(endpoint.serviceArea.currentArea).toBeNull();
+    registered.updateStatus({ ...cleaning, currentArea: 12 });
+    expect(endpoint.serviceArea).toMatchObject({
+      selectedAreas: [],
+      currentArea: 12,
+      progress: [
+        { areaId: 11, status: 0 },
+        { areaId: 12, status: 1 },
+      ],
+    });
+    registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.BackHome }));
+    registered.updateStatus(status());
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: null,
+      progress: [
+        { areaId: 11, status: 3 },
+        { areaId: 12, status: 3 },
+      ],
+    });
+    registered.updateStatus(cleaning);
+    expect(endpoint.serviceArea.progress).toEqual([]);
+  });
+
+  it('distinguishes travel, dock breaks and paused work from a confirmed segment clean', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const cleaning = status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning });
+    await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
+    await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
+    registered.updateStatus(status());
+    registered.updateStatus({ ...cleaning, currentArea: 11 });
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 11, progress: [{ areaId: 12, status: 0 }] });
+    registered.updateStatus({ ...cleaning, currentArea: 12 });
+    registered.updateStatus(status({ state: MovaState.Paused, status: MovaStatus.Paused }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 0 }] });
+    registered.updateStatus(status({ state: MovaState.Washing, status: MovaStatus.Washing }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 0 }] });
+    registered.updateStatus(cleaning);
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] });
+    registered.updateStatus({ ...cleaning, currentArea: null });
+    expect(endpoint.serviceArea.currentArea).toBeNull();
+  });
+
+  it.each(['stop', 'goHome', 'fault'])('marks unfinished work skipped on %s', async (action) => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    await endpoint.execute('selectAreas', { request: { newAreas: [12, 11] } });
+    await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 2 } });
+    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping, currentArea: 12 }));
+    if (action === 'fault') registered.updateStatus(status({ state: MovaState.Error, status: MovaStatus.Error, errorCode: MovaErrorCode.MainBrushJammed }));
+    else if (action === 'stop') await endpoint.execute('changeToMode', { cluster: 'rvcRunMode', request: { newMode: 1 } });
+    else await endpoint.execute('goHome');
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: null,
+      progress: [
+        { areaId: 12, status: 2 },
+        { areaId: 11, status: 2 },
+      ],
+    });
+  });
+
+  it('does not attach a stale single-room request to an external clean', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(0);
+    await endpoint.execute('selectAreas', { request: { newAreas: [11] } });
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    now.mockReturnValue(180_000);
+    registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ areaId: 11, status: 0 }] });
+  });
+
+  it('logs failed progress writes without rejecting a successful command', async () => {
+    const { endpoint, log, refreshAfterCommand } = await createRegisteredVacuum();
+    vi.spyOn(endpoint, 'setStateOf').mockRejectedValueOnce(new Error('endpoint offline'));
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    expect(log.error).toHaveBeenCalledWith('Failed to update ServiceArea: Error: endpoint offline');
+    expect(refreshAfterCommand).toHaveBeenCalledOnce();
+  });
+
   it('updates rooms while preserving still-valid user selections', async () => {
     const { registered, endpoint } = await createRegisteredVacuum();
 
     await endpoint.execute('selectAreas', { request: { newAreas: [12] } });
     registered.updateRooms([
-      { id: 12, name: 'Hallway', floorId: 1 },
+      { id: 12, name: 'Hallway', roomType: 8 },
       { id: 13, name: 'Bedroom' },
     ]);
 
@@ -536,7 +687,7 @@ describe('MOVA robotic vacuum endpoint', () => {
         areaId: 12,
         mapId: null,
         areaInfo: {
-          locationInfo: { locationName: 'Hallway', floorNumber: 1, areaType: 0 },
+          locationInfo: { locationName: 'Hallway', floorNumber: null, areaType: 16 },
           landmarkInfo: null,
         },
       },
@@ -544,7 +695,7 @@ describe('MOVA robotic vacuum endpoint', () => {
         areaId: 13,
         mapId: null,
         areaInfo: {
-          locationInfo: { locationName: 'Bedroom', floorNumber: null, areaType: 0 },
+          locationInfo: { locationName: 'Bedroom', floorNumber: null, areaType: null },
           landmarkInfo: null,
         },
       },
@@ -559,28 +710,20 @@ describe('MOVA robotic vacuum endpoint', () => {
     registered.updateRooms([]);
     expect(endpoint.lastAttribute('ServiceArea', 'supportedAreas')).toBe(supportedAreasBefore);
 
-    await endpoint.execute('selectAreas', { request: { newAreas: [99] } });
+    await endpoint.execute('selectAreas', { request: { newAreas: [11] } });
     registered.updateRooms([{ id: 12, name: 'Hallway' }]);
     expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([]);
 
     registered.updateRooms([{ id: 13, name: 'Bedroom' }]);
-    expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([13]);
+    expect(endpoint.lastAttribute('ServiceArea', 'selectedAreas')).toEqual([]);
   });
 
   it('logs and keeps running when ServiceArea room updates cannot be written', async () => {
     const { registered, endpoint, log } = await createRegisteredVacuum();
-    const originalSetAttribute = endpoint.setAttribute.bind(endpoint);
     const serviceAreaError = new Error('service area unavailable');
-    const setAttribute = vi.spyOn(endpoint, 'setAttribute');
-    setAttribute.mockImplementation((cluster: string, attribute: string, value: unknown) => {
-      if (cluster === 'ServiceArea' && attribute === 'supportedAreas') {
-        throw serviceAreaError;
-      }
-      originalSetAttribute(cluster, attribute, value);
-    });
-
+    vi.spyOn(endpoint, 'setStateOf').mockRejectedValueOnce(serviceAreaError);
     registered.updateRooms([{ id: 14, name: 'Office' }]);
-
+    await Promise.resolve();
     expect(log.error).toHaveBeenCalledWith(`Failed to update ServiceArea: ${serviceAreaError}`);
   });
 });

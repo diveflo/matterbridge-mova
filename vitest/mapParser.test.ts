@@ -18,7 +18,7 @@ describe('MOVA map parser formats', () => {
       },
     });
 
-    expect(parseRoomsFromMapData(payload)).toEqual([{ id: 1, name: 'Room', floorId: 99 }]);
+    expect(parseRoomsFromMapData(payload)).toEqual([{ id: 1, name: 'Room', roomType: 99 }]);
     expect(parseRoomsFromMapData([])).toEqual([]);
     expect(parseRoomsFromMapData('')).toEqual([]);
     expect(parseRoomsFromMapData(JSON.stringify([]))).toEqual([]);
@@ -27,7 +27,7 @@ describe('MOVA map parser formats', () => {
   it('parses directly compressed JSON maps', () => {
     const payload = compressedBase64(JSON.stringify({ seg_inf: { '3': { type: 6 } } }));
 
-    expect(parseRoomsFromMapData(payload)).toEqual([{ id: 3, name: 'Bathroom', floorId: 6 }]);
+    expect(parseRoomsFromMapData(payload)).toEqual([{ id: 3, name: 'Bathroom', roomType: 6 }]);
   });
 
   it('parses JSON and compressed nested rism payloads', () => {
@@ -35,8 +35,8 @@ describe('MOVA map parser formats', () => {
     const jsonRism = Buffer.from(JSON.stringify(segmentInfo)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
     const compressedRism = compressedBase64(JSON.stringify(segmentInfo));
 
-    expect(parseRoomsFromMapData({ rism: jsonRism })).toEqual([{ id: 4, name: 'Balcony', floorId: 7 }]);
-    expect(parseRoomsFromMapData({ rism: compressedRism })).toEqual([{ id: 4, name: 'Balcony', floorId: 7 }]);
+    expect(parseRoomsFromMapData({ rism: jsonRism })).toEqual([{ id: 4, name: 'Balcony', roomType: 7 }]);
+    expect(parseRoomsFromMapData({ rism: compressedRism })).toEqual([{ id: 4, name: 'Balcony', roomType: 7 }]);
   });
 
   it('extracts embedded JSON from noisy compressed map layers', () => {
@@ -44,8 +44,8 @@ describe('MOVA map parser formats', () => {
     const outerPayload = compressedBase64(Buffer.concat([Buffer.alloc(1_200, 0), Buffer.from(JSON.stringify({ rism }))]));
     const embeddedRism = compressedBase64(`binary-prefix ${JSON.stringify({ note: 'escaped "} brace', seg_inf: { '6': { type: 9 } } })} trailing-data`);
 
-    expect(parseRoomsFromMapData(outerPayload)).toEqual([{ id: 5, name: 'Corridor', floorId: 8 }]);
-    expect(parseRoomsFromMapData({ rism: embeddedRism })).toEqual([{ id: 6, name: 'Utility Room', floorId: 9 }]);
+    expect(parseRoomsFromMapData(outerPayload)).toEqual([{ id: 5, name: 'Corridor', roomType: 8 }]);
+    expect(parseRoomsFromMapData({ rism: embeddedRism })).toEqual([{ id: 6, name: 'Utility Room', roomType: 9 }]);
   });
 
   it('returns an empty room list for incomplete and corrupt encoded payloads', () => {
