@@ -82,6 +82,14 @@ export interface RoomInfo {
   icon?: string;
 }
 
+// A sample from a live map. Missing fields mean the frame supplied no update.
+export interface RoomTracking {
+  receivedAt: number;
+  currentArea?: number | null;
+  completed?: number[];
+  pending?: number[];
+}
+
 // Device state enums (siid=2 piid=1 operatingMode)
 export enum MovaState {
   Unknown = -1,

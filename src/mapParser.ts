@@ -10,7 +10,7 @@
 
 import { inflateSync } from 'node:zlib';
 
-import type { RoomInfo } from './types.js';
+import type { RoomInfo, RoomTracking } from './types.js';
 
 const ROOM_TYPE_NAMES: Readonly<Record<number, string>> = {
   0: 'Room',
@@ -85,52 +85,133 @@ function findContainingJson(source: string, property: string): Record<string, un
   return null;
 }
 
-function decodeMapPayload(mapData: unknown): Record<string, unknown> | null {
-  if (isRecord(mapData)) return mapData;
-  if (typeof mapData !== 'string' || mapData.length === 0) return null;
+// MOVA I/P frames are a little-endian header, a rectangular byte array and a
+// JSON tail. The live robot position and the saved room grid can be in separate
+// frames. See https://github.com/JustAnotherPU/mova-local-ha/blob/main/docs/ENTITIES.md (section 6).
+const HEADER = 27;
+const MAX_FRAME = 8 * 1024 * 1024;
 
-  const json = parseJsonRecord(mapData);
-  if (json) return json;
+interface Layer {
+  tail: Record<string, unknown>;
+  frame?: {
+    id: number;
+    sequence: number;
+    full: boolean;
+    x: number;
+    y: number;
+    angle: number;
+    left: number;
+    top: number;
+    step: number;
+    width: number;
+    height: number;
+    pixels: Buffer;
+  };
+}
+
+function decodeLayer(input: unknown, marker: 'rism' | 'seg_inf'): Layer | undefined {
+  if (Buffer.isBuffer(input) && input[0] !== 0x78) input = input.toString('utf8');
+  if (isRecord(input) && !Buffer.isBuffer(input)) return { tail: input };
+  if (!Buffer.isBuffer(input) && typeof input !== 'string') return;
+  if (!input.length || input.length > MAX_FRAME * 2) return;
+  if (typeof input === 'string') {
+    const json = parseJsonRecord(input);
+    if (json) return { tail: json };
+    if (input.includes(',')) return; // Unsupported encrypted frame.
+  }
 
   try {
-    const decoded = Buffer.from(mapData, 'base64');
-    if (decoded.length === 0) return null;
-
-    if (decoded[0] !== 0x78) {
-      return parseJsonRecord(decoded.toString('utf-8'));
+    const bytes = typeof input === 'string' ? Buffer.from(input, 'base64') : input;
+    const raw = bytes[0] === 0x78 ? inflateSync(bytes, { maxOutputLength: MAX_FRAME }) : bytes;
+    if (raw[0] === 0x7b) {
+      const json = parseJsonRecord(raw.toString('utf8'));
+      if (json) return { tail: json };
     }
-
-    const decompressed = inflateSync(decoded);
-    const directJson = parseJsonRecord(decompressed.toString('utf-8'));
-    if (directJson) return directJson;
-    const searchStart = Math.max(0, decompressed.length - 50_000);
-    return findContainingJson(decompressed.subarray(searchStart).toString('latin1'), 'rism');
+    if (raw.length >= HEADER && (raw[4] === 0x49 || raw[4] === 0x50)) {
+      const width = raw.readUInt16LE(19);
+      const height = raw.readUInt16LE(21);
+      const end = HEADER + width * height;
+      if (end > raw.length) return;
+      const tailText = raw.toString('utf8', end).replace(/\0+$/, '').trim();
+      const tail = tailText ? parseJsonRecord(tailText) : {};
+      if (!tail) return;
+      return {
+        tail,
+        frame: {
+          id: raw.readUInt16LE(0),
+          sequence: raw.readUInt16LE(2),
+          full: raw[4] === 0x49,
+          x: raw.readInt16LE(5),
+          y: raw.readInt16LE(7),
+          angle: raw.readInt16LE(9),
+          step: raw.readUInt16LE(17),
+          width,
+          height,
+          left: raw.readInt16LE(23),
+          top: raw.readInt16LE(25),
+          pixels: raw.subarray(HEADER, end),
+        },
+      };
+    }
+    const tail = parseJsonRecord(raw.toString('utf8')) ?? findContainingJson(raw.subarray(-50_000).toString('utf8'), marker);
+    if (tail) return { tail };
   } catch {
-    return null;
+    return;
   }
 }
 
-function decodeRismPayload(rism: unknown): Record<string, unknown> | null {
-  if (typeof rism !== 'string' || rism.length === 0) return null;
-
-  try {
-    const standardBase64 = rism.replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = Buffer.from(standardBase64, 'base64');
-    if (decoded.length === 0) return null;
-
-    if (decoded[0] !== 0x78) {
-      return parseJsonRecord(decoded.toString('utf-8'));
-    }
-
-    const decompressed = inflateSync(decoded).toString('utf-8');
-    const json = parseJsonRecord(decompressed);
-    if (json) return json;
-
-    const containingObject = findContainingJson(decompressed, 'seg_inf');
-    return containingObject?.seg_inf ? containingObject : null;
-  } catch {
-    return null;
+function areaIds(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return;
+  // A single item denotes a room. Longer arrays describe zones or coordinates.
+  const ids = new Set<number>();
+  for (const entry of value) {
+    if (Array.isArray(entry) && entry.length === 1 && Number.isSafeInteger(entry[0]) && entry[0] > 0 && entry[0] <= 63) ids.add(entry[0]);
   }
+  return [...ids];
+}
+
+interface Grid {
+  id: number;
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  step: number;
+  pixels: Buffer;
+  layout: 'frame' | 'v3' | 'saved';
+}
+
+interface MapUpdate {
+  rooms: RoomInfo[];
+  tracking?: RoomTracking;
+  stale?: boolean;
+  hasPosition?: boolean;
+  hasRoomGrid?: boolean;
+}
+
+function roomGrid({ frame, tail }: Layer): Grid | undefined {
+  if (!frame?.full || !frame.step || !frame.pixels.length) return;
+  const { id, width, height, step } = frame;
+  const origin = tail.origin;
+  const [left, top] = Array.isArray(origin) && Number.isSafeInteger(origin[0]) && Number.isSafeInteger(origin[1]) ? origin : [frame.left, frame.top];
+  const layout = tail.fsm === 1 ? 'frame' : ['saveMapId', 'cover', 'diff', 'curtain'].some((key) => key in tail) ? 'v3' : 'saved';
+  return { id, width, height, step, left, top, layout, pixels: Buffer.from(frame.pixels) };
+}
+
+function roomAt(grid: Grid, x: number, y: number): number | null {
+  const col = Math.floor((x - grid.left) / grid.step);
+  const row = Math.floor((y - grid.top) / grid.step);
+  if (col < 0 || row < 0 || col >= grid.width || row >= grid.height) return null;
+  const pixel = grid.pixels[row * grid.width + col];
+  if (grid.layout === 'frame') {
+    const id = pixel >> 2;
+    return id > 0 && id <= 60 ? id : null;
+  }
+  if (grid.layout === 'v3') {
+    const id = pixel & 31;
+    return id > 0 && id < 31 && (pixel & 96) !== 96 ? id : null;
+  }
+  return pixel & 63 || null;
 }
 
 function parseSegmentInfo(value: unknown): RoomInfo[] {
@@ -164,13 +245,54 @@ function parseSegmentInfo(value: unknown): RoomInfo[] {
   return rooms;
 }
 
+/** One reader per vacuum. Keep the saved grid in memory for position-only P frames. */
+export class MovaMapReader {
+  private grid?: Grid;
+  private session?: number;
+  private lastFrame?: { id: number; sequence: number };
+  private lastReceivedAt = -1;
+
+  read(input: unknown, receivedAt?: number): MapUpdate | undefined {
+    const live = decodeLayer(input, 'rism');
+    if (!live) return;
+    const { frame, tail } = live;
+    if (receivedAt !== undefined) {
+      // The /0 and /1 object downloads can finish in reverse order.
+      if (receivedAt < this.lastReceivedAt) return { rooms: [], stale: true };
+      if (frame && this.lastFrame?.id === frame.id) {
+        const distance = (frame.sequence - this.lastFrame.sequence) & 0xffff;
+        if (distance === 0 || distance > 0x7fff) return { rooms: [], stale: true };
+      }
+      if (frame) this.lastFrame = { id: frame.id, sequence: frame.sequence };
+      this.lastReceivedAt = receivedAt;
+    }
+
+    const saved = decodeLayer(tail.rism, 'seg_inf');
+    const rooms = parseSegmentInfo(tail.seg_inf ?? saved?.tail.seg_inf);
+    // An occupancy/delta image is not a room grid. Prefer the embedded saved map.
+    const grid = saved ? roomGrid(saved) : tail.seg_inf ? roomGrid(live) : undefined;
+    if (grid) {
+      this.grid = grid;
+      this.session = frame?.id;
+    }
+    if (receivedAt === undefined) return { rooms };
+
+    const completed = areaIds(tail.combinecleanedarea);
+    const pending = areaIds(tail.combinenotcleanedarea);
+    if (!frame && !completed && !pending) return { rooms };
+    const tracking: RoomTracking = { receivedAt, completed, pending };
+    if (frame) {
+      const usable = !tail.nr && frame.angle !== 32767 && frame.x !== 32767 && frame.y !== 32767;
+      const sameMap = tail.curid === undefined ? frame.id === this.session : Number(tail.curid) === this.grid?.id;
+      if (sameMap && this.grid) tracking.currentArea = usable ? roomAt(this.grid, frame.x, frame.y) : null;
+      else if (this.grid) tracking.currentArea = null;
+      return { rooms, tracking, hasPosition: usable, hasRoomGrid: sameMap && !!this.grid };
+    }
+    return { rooms, tracking };
+  }
+}
+
 /** Parse room definitions from any supported MOVA map representation. */
 export function parseRoomsFromMapData(mapData: unknown): RoomInfo[] {
-  const parsed = decodeMapPayload(mapData);
-  if (!parsed) return [];
-
-  if (parsed.seg_inf) return parseSegmentInfo(parsed.seg_inf);
-
-  const rism = decodeRismPayload(parsed.rism);
-  return rism?.seg_inf ? parseSegmentInfo(rism.seg_inf) : [];
+  return new MovaMapReader().read(mapData)?.rooms ?? [];
 }

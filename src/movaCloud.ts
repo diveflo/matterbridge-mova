@@ -19,6 +19,7 @@ import {
   type DeviceStatus,
   type MovaCountry,
   type RoomInfo,
+  type RoomTracking,
   MovaState,
   MovaStatus,
   MovaFanSpeed,
@@ -45,7 +46,7 @@ import {
   MOVA_STATUS_VALUES,
   isSupportedModel,
 } from './constants.js';
-import { parseRoomsFromMapData } from './mapParser.js';
+import { MovaMapReader } from './mapParser.js';
 
 // Buffer time before token expiry to trigger refresh (5 minutes)
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -553,6 +554,30 @@ export class MovaCloudProtocol {
     return false;
   }
 
+  private mapReaders = new Map<string, MovaMapReader>();
+
+  private acceptMap(did: string, value: unknown, source: string, receivedAt?: number): boolean {
+    let reader = this.mapReaders.get(did);
+    if (!reader) {
+      reader = new MovaMapReader();
+      this.mapReaders.set(did, reader);
+    }
+    const result = reader.read(value, receivedAt);
+    if (!result) return false;
+    if (result.stale) return true; // Already superseded. No download fallback needed.
+    const { rooms, tracking } = result;
+    if (rooms.length) this.cachedRooms.set(did, rooms);
+    if (!rooms.length && !tracking) return false;
+    if (receivedAt !== undefined) {
+      // Only log decoded room IDs. Raw maps and robot coordinates stay private.
+      this.log.info(
+        `Room tracking (${source}): rooms=${rooms.length}, current=${tracking?.currentArea ?? 'unknown'}, completed=${JSON.stringify(tracking?.completed ?? null)}, pending=${JSON.stringify(tracking?.pending ?? null)}, position=${!!result.hasPosition}, grid=${!!result.hasRoomGrid}`,
+      );
+    }
+    this.roomUpdateCallbacks.get(did)?.(rooms, tracking);
+    return true;
+  }
+
   /**
    * Fetch map data from cloud storage using the object path.
    * Called when MQTT notifies us of a new map at siid=6 piid=3.
@@ -560,8 +585,9 @@ export class MovaCloudProtocol {
    *
    * @param did
    * @param objectPath
+   * @param receivedAt - MQTT notification time. Omitted during initial room discovery.
    */
-  private async fetchMapFromCloudStorage(did: string, objectPath: string): Promise<void> {
+  private async fetchMapFromCloudStorage(did: string, objectPath: string, receivedAt?: number): Promise<void> {
     try {
       this.log.info(`Fetching map data from cloud storage: ${objectPath}`);
 
@@ -571,7 +597,7 @@ export class MovaCloudProtocol {
       interface DeviceDataResponse {
         code: number;
         msg?: string;
-        data?: Record<string, string>;
+        data?: string | Record<string, string>;
       }
 
       for (const key of mapKeys) {
@@ -581,22 +607,9 @@ export class MovaCloudProtocol {
         });
 
         if (response?.code === 0 && response.data) {
-          for (const [, value] of Object.entries(response.data)) {
-            if (value && typeof value === 'string' && value.length > 50) {
-              // Check if this value might contain segment info
-              if (value.includes('seg_inf') || value.includes('"name"')) {
-                const rooms = parseRoomsFromMapData(value);
-                if (rooms.length > 0) {
-                  this.log.info(`Found ${rooms.length} rooms from cloud storage: ${rooms.map((r) => r.name).join(', ')}`);
-                  this.cachedRooms.set(did, rooms);
-                  const roomCallback = this.roomUpdateCallbacks.get(did);
-                  if (roomCallback) {
-                    roomCallback(rooms);
-                  }
-                  return;
-                }
-              }
-            }
+          const values = typeof response.data === 'string' ? [response.data] : Object.values(response.data);
+          for (const value of values) {
+            if (this.acceptMap(did, value, 'Device data', receivedAt)) return;
           }
         }
       }
@@ -619,34 +632,9 @@ export class MovaCloudProtocol {
         try {
           const mapResponse = await fetch(url);
           if (mapResponse.ok) {
-            const mapText = await mapResponse.text();
-
-            // Try parsing directly (may already be base64-encoded)
-            let rooms = parseRoomsFromMapData(mapText);
-            if (rooms.length > 0) {
-              this.log.info(`Found ${rooms.length} rooms from ${source}: ${rooms.map((r) => r.name).join(', ')}`);
-              this.cachedRooms.set(did, rooms);
-              const roomCallback = this.roomUpdateCallbacks.get(did);
-              if (roomCallback) {
-                roomCallback(rooms);
-              }
-              return true;
-            }
-
-            // If that failed and it looks like binary, try base64-encoding it
-            if (mapText.charCodeAt(0) < 32 || mapText.charCodeAt(0) > 126) {
-              const mapBuffer = await (await fetch(url)).arrayBuffer();
-              rooms = parseRoomsFromMapData(Buffer.from(mapBuffer).toString('base64'));
-              if (rooms.length > 0) {
-                this.log.info(`Found ${rooms.length} rooms from ${source}: ${rooms.map((r) => r.name).join(', ')}`);
-                this.cachedRooms.set(did, rooms);
-                const roomCallback = this.roomUpdateCallbacks.get(did);
-                if (roomCallback) {
-                  roomCallback(rooms);
-                }
-                return true;
-              }
-            }
+            // Read the same response once for text, base64 and binary formats.
+            const data = Buffer.from(await mapResponse.arrayBuffer());
+            return this.acceptMap(did, data, source, receivedAt);
           }
         } catch {
           // Failed to download map
@@ -665,9 +653,9 @@ export class MovaCloudProtocol {
         if (typeof ossResponse.data === 'string' && ossResponse.data.startsWith('http')) {
           if (await tryDownloadMap(ossResponse.data, 'OSS')) return;
         } else if (typeof ossResponse.data === 'object') {
-          for (const [key, url] of Object.entries(ossResponse.data)) {
+          for (const url of Object.values(ossResponse.data)) {
             if (url && typeof url === 'string' && url.startsWith('http')) {
-              if (await tryDownloadMap(url, `OSS[${key}]`)) return;
+              if (await tryDownloadMap(url, 'OSS')) return;
             }
           }
         }
@@ -685,15 +673,16 @@ export class MovaCloudProtocol {
         if (typeof fileResponse.data === 'string' && fileResponse.data.startsWith('http')) {
           if (await tryDownloadMap(fileResponse.data, 'Download')) return;
         } else if (typeof fileResponse.data === 'object') {
-          for (const [key, url] of Object.entries(fileResponse.data)) {
+          for (const url of Object.values(fileResponse.data)) {
             if (url && typeof url === 'string' && url.startsWith('http')) {
-              if (await tryDownloadMap(url, `Download[${key}]`)) return;
+              if (await tryDownloadMap(url, 'Download')) return;
             }
           }
         }
       }
 
-      this.log.debug('No room data found in cloud storage');
+      if (receivedAt !== undefined) this.log.info('Room tracking (download): no decodable room or map data');
+      else this.log.debug('No room data found in cloud storage');
     } catch (error) {
       this.log.debug(`Failed to fetch map from cloud storage: ${error}`);
     }
@@ -911,17 +900,7 @@ export class MovaCloudProtocol {
         // Check for map data in MQTT message (siid=6 or siid=99)
         const mapDataProps = props.filter((p) => (p.siid === 6 && (p.piid === 1 || p.piid === 2 || p.piid === 8)) || (p.siid === 99 && p.piid === 98));
         for (const prop of mapDataProps) {
-          if (prop.value) {
-            const rooms = parseRoomsFromMapData(prop.value);
-            if (rooms.length > 0) {
-              this.log.info(`Parsed ${rooms.length} rooms from MQTT: ${rooms.map((r) => r.name).join(', ')}`);
-              this.cachedRooms.set(did, rooms);
-              const roomCallback = this.roomUpdateCallbacks.get(did);
-              if (roomCallback) {
-                roomCallback(rooms);
-              }
-            }
-          }
+          if (prop.value) this.acceptMap(did, prop.value, 'MQTT', prop.siid === 6 && prop.piid === 8 ? undefined : Date.now());
         }
 
         // Check for map storage path notification (siid: 6, piid: 3)
@@ -930,40 +909,31 @@ export class MovaCloudProtocol {
         if (mapPathProp?.value && typeof mapPathProp.value === 'string') {
           this.log.info(`Received map storage path: ${mapPathProp.value}`);
           // Fetch map data from cloud storage in background
-          this.fetchMapFromCloudStorage(did, mapPathProp.value).catch((err) => {
+          this.fetchMapFromCloudStorage(did, mapPathProp.value, Date.now()).catch((err) => {
             this.log.debug(`Failed to fetch map from cloud storage: ${err}`);
           });
         }
       }
 
       // Handle result field (response to get_properties)
-      if (data.result && Array.isArray(data.result)) {
-        this.log.debug(`MQTT result array with ${data.result.length} items`);
-        const results = data.result as Array<{ siid?: number; piid?: number; value?: unknown; code?: number }>;
+      const resultArray = innerData.result ?? data.result;
+      if (Array.isArray(resultArray)) {
+        this.log.debug(`MQTT result array with ${resultArray.length} items`);
+        const results = resultArray as Array<{ siid?: number; piid?: number; value?: unknown; code?: number }>;
 
         for (const result of results) {
           if (result.siid === 6 && result.value && result.code === 0) {
-            this.log.info(`Got map property from MQTT result: siid=6 piid=${result.piid}`);
-            const rooms = parseRoomsFromMapData(result.value);
-            if (rooms.length > 0) {
-              this.log.info(`Parsed ${rooms.length} rooms from MQTT result: ${rooms.map((r) => r.name).join(', ')}`);
-              this.cachedRooms.set(did, rooms);
-              const roomCallback = this.roomUpdateCallbacks.get(did);
-              if (roomCallback) {
-                roomCallback(rooms);
-              }
-            }
+            this.acceptMap(did, result.value, 'MQTT result', result.piid === 1 ? Date.now() : undefined);
           }
         }
       }
     } catch (e) {
       this.log.debug(`Failed to parse MQTT message: ${e}`);
-      this.log.debug(`Raw payload: ${payload.substring(0, 200)}`);
     }
   }
 
   // Callback for room updates received via MQTT
-  private roomUpdateCallbacks: Map<string, (rooms: RoomInfo[]) => void> = new Map();
+  private roomUpdateCallbacks: Map<string, (rooms: RoomInfo[], tracking?: RoomTracking) => void> = new Map();
 
   /**
    * Register callback for room updates from MQTT.
@@ -971,7 +941,7 @@ export class MovaCloudProtocol {
    * @param did
    * @param callback
    */
-  onRoomUpdate(did: string, callback: (rooms: RoomInfo[]) => void): void {
+  onRoomUpdate(did: string, callback: (rooms: RoomInfo[], tracking?: RoomTracking) => void): void {
     this.roomUpdateCallbacks.set(did, callback);
   }
 
@@ -1379,6 +1349,7 @@ export class MovaCloudProtocol {
     this.roomUpdateCallbacks.clear();
     this.cachedStatus.clear();
     this.cachedRooms.clear();
+    this.mapReaders.clear();
     this.deviceModels.clear();
     this.deviceOwnerIds.clear();
     this.deviceBindDomains.clear();

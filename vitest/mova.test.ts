@@ -548,6 +548,71 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] });
   });
 
+  it('keeps a map that arrives before the cloud acknowledgement and cleaning confirmation', async () => {
+    const { registered, endpoint, cloud } = await createRegisteredVacuum();
+    await endpoint.execute('selectAreas', { request: { newAreas: [11, 12] } });
+    cloud.startCleaning.mockImplementationOnce(async () => {
+      registered.updateRooms([], { receivedAt: Date.now(), currentArea: 12, pending: [11, 12] });
+      return true;
+    });
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    expect(endpoint.serviceArea.currentArea).toBeNull();
+    registered.updateStatus(status({ state: MovaState.Paused, status: MovaStatus.SegmentCleaning }));
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ status: 0 }, { status: 1 }] });
+  });
+
+  it('requires explicit completion, preserves it on stop and ignores maps from other jobs', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const cleaning = status({ state: MovaState.Paused, status: MovaStatus.SegmentCleaning });
+    await endpoint.execute('selectAreas', { request: { newAreas: [11, 12] } });
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    registered.updateStatus(cleaning);
+    registered.updateRooms([], { receivedAt: 0, currentArea: 12, completed: [11] });
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ status: 0 }, { status: 0 }] });
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 11 });
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 12 });
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: 12, progress: [{ status: 0 }, { status: 1 }] });
+    registered.updateRooms([], { receivedAt: Date.now(), completed: [12], pending: [11] });
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ status: 0 }, { status: 3 }] });
+    await endpoint.execute('goHome');
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 11, completed: [11, 12] });
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ status: 2 }, { status: 3 }] });
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    registered.updateStatus(cleaning);
+    expect(endpoint.serviceArea).toMatchObject({ currentArea: null, progress: [{ status: 0 }, { status: 0 }] });
+  });
+
+  it('builds unrestricted progress from known rooms only and filters conflicting evidence', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Cleaning }));
+    registered.updateRooms(rooms, { receivedAt: Date.now(), currentArea: 99, completed: [11, 12, 99], pending: [12] });
+    expect(endpoint.serviceArea).toMatchObject({
+      selectedAreas: [],
+      currentArea: null,
+      progress: [
+        { areaId: 11, status: 3 },
+        { areaId: 12, status: 0 },
+      ],
+    });
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 12 });
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: 12,
+      progress: [
+        { areaId: 11, status: 3 },
+        { areaId: 12, status: 1 },
+      ],
+    });
+    registered.updateStatus(status({ state: MovaState.Washing, status: MovaStatus.Washing }));
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 11, completed: [12] });
+    expect(endpoint.serviceArea).toMatchObject({
+      currentArea: null,
+      progress: [
+        { areaId: 11, status: 3 },
+        { areaId: 12, status: 0 },
+      ],
+    });
+  });
+
   it('keeps the last reported room across partial updates, clears unknown IDs and never assumes a route', async () => {
     const { registered, endpoint } = await createRegisteredVacuum();
     const cleaning = status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping });

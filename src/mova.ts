@@ -11,7 +11,7 @@ import { MatterbridgeServiceAreaServer } from 'matterbridge/behaviors';
 import { RoomProgress, serviceAreas, type AreaReport } from './serviceArea.js';
 import type { MovaPlatform } from './platform.js';
 import type { MovaCloudProtocol } from './movaCloud.js';
-import type { MovaDevice, DeviceStatus, RoomInfo } from './types.js';
+import type { MovaDevice, DeviceStatus, RoomInfo, RoomTracking } from './types.js';
 import { MovaState, MovaStatus, MovaCleaningMode } from './types.js';
 import { getOperationalStateFromMova, getOperationalErrorFromMova } from './constants.js';
 import {
@@ -38,7 +38,7 @@ export interface MovaVacuumDevice {
   model: string;
   device: RoboticVacuumCleaner;
   updateStatus: (status: DeviceStatus) => void;
-  updateRooms: (rooms: RoomInfo[]) => void;
+  updateRooms: (rooms: RoomInfo[], tracking?: RoomTracking) => void;
 }
 
 type MatterCommandData = Record<string, unknown>;
@@ -121,6 +121,7 @@ export async function discoverAndRegisterDevices(
   let trackedOperationalState = initialOperationalState;
   let trackedError: number | null | undefined = undefined; // undefined = not yet set
   let latestStatus: DeviceStatus | undefined;
+  let latestMap: RoomTracking | undefined;
 
   // Matterbridge validates SelectAreas and commits the selection in its own transaction.
   // Read the accepted value instead of writing to the cluster from the command handler.
@@ -209,6 +210,8 @@ export async function discoverAndRegisterDevices(
         const movaCleanMode = rvcToMovaCleanMode(trackedCleanMode, vacuumAndMopMode) ?? MovaCleaningMode.SweepingAndMopping;
         const movaFanSpeed = rvcToMovaFanSpeed(trackedCleanMode, suctionLevel);
         const beforeStart = latestStatus;
+        const beforeMap = latestMap;
+        const startedAt = Date.now();
         const targetAreas = selection();
         const cleanWholeHome = !targetAreas.length || targetAreas.length === rvc.stateOf(MatterbridgeServiceAreaServer).supportedAreas.length;
         const previousRunMode = trackedRunMode;
@@ -228,7 +231,8 @@ export async function discoverAndRegisterDevices(
             rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
           },
           () => {
-            const pending = roomProgress.start(targetAreas);
+            const pending = roomProgress.start(targetAreas, startedAt);
+            if (latestMap && latestMap !== beforeMap) roomProgress.observeMap(latestMap);
             // MQTT can confirm cleaning before the cloud acknowledges the start command.
             if (latestStatus && latestStatus !== beforeStart) {
               return roomProgress.update(latestStatus, trackedRunMode, trackedOperationalState, trackedError != null, targetAreas) ?? pending;
@@ -393,16 +397,21 @@ export async function discoverAndRegisterDevices(
     }
   }
 
-  function updateRooms(newRooms: RoomInfo[]): void {
-    if (!newRooms.length) return;
+  function updateRooms(newRooms: RoomInfo[], tracking?: RoomTracking): void {
+    if (tracking) latestMap = tracking;
+    if (!newRooms.length) {
+      if (tracking) publishAreas(roomProgress.observeMap(tracking));
+      return;
+    }
 
     const supportedAreas = serviceAreas(newRooms);
     const ids = supportedAreas.map((area) => area.areaId);
     const previous = rvc.stateOf(MatterbridgeServiceAreaServer);
     const selectedAreas = previous.selectedAreas.filter((id) => ids.includes(id));
-    const currentArea = previous.currentArea != null && ids.includes(previous.currentArea) ? previous.currentArea : null;
-    const progress = previous.progress.filter(({ areaId }) => ids.includes(areaId));
     roomProgress.updateRooms(ids);
+    const report = tracking && roomProgress.observeMap(tracking);
+    const currentArea = report ? report.currentArea : previous.currentArea != null && ids.includes(previous.currentArea) ? previous.currentArea : null;
+    const progress = report?.progress ?? previous.progress.filter(({ areaId }) => ids.includes(areaId));
 
     // All references must remain valid when the room list changes.
     rvc.setStateOf(MatterbridgeServiceAreaServer, { supportedAreas, selectedAreas, currentArea, progress }).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
@@ -419,18 +428,19 @@ export async function discoverAndRegisterDevices(
     // Force-set operational state and run mode to override any persisted values from previous sessions
     // This is critical because matterbridge persists attribute values, and our tracking
     // variables won't know about stale persisted values
-    rvc.setAttribute('RvcOperationalState', 'operationalState', initialOperationalState, log);
+    await rvc.setAttribute('RvcOperationalState', 'operationalState', initialOperationalState, log);
     log.info(`Set initial operational state to ${initialOperationalState} (0=Stopped, 1=Running, 2=Paused, 3=Error, 64=SeekingCharger, 65=Charging, 66=Docked)`);
 
-    rvc.setAttribute('RvcRunMode', 'currentMode', initialRunMode, log);
+    await rvc.setAttribute('RvcRunMode', 'currentMode', initialRunMode, log);
     log.info(`Set initial run mode to ${initialRunMode} (1=Idle, 2=Cleaning, 3=Mapping)`);
 
-    rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
+    await rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
     log.info(`Set initial clean mode to ${trackedCleanMode} (0-3=Vacuum suction, 4-7=Vacuum&Mop suction, 8=MopOnly)`);
 
     // Set initial error state (required by Matter - must always be set)
     const initialError = initialStatus ? getOperationalErrorFromMova(initialStatus.errorCode) : null;
-    rvc.setAttribute('RvcOperationalState', 'operationalError', { errorStateId: initialError ?? 0 }, log);
+    await rvc.setAttribute('RvcOperationalState', 'operationalError', { errorStateId: initialError ?? 0 }, log);
+    trackedError = initialError;
 
     // Set initial status AFTER device is registered (endpoint must be active)
     if (initialStatus) {

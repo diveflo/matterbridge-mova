@@ -323,7 +323,10 @@ describe('MOVA platform lifecycle', () => {
     expect(cloud.connectMqtt).toHaveBeenCalledWith(cloudDevice, expect.any(Function));
     expect(log.info).toHaveBeenCalledWith(`MQTT connected for ${discoveredDevice.name}, polling every 900s`);
     expect(discoveredDevice.updateStatus).toHaveBeenCalledWith(activeStatus);
-    expect(discoveredDevice.updateRooms).toHaveBeenCalledWith(rooms);
+    expect(discoveredDevice.updateRooms).toHaveBeenCalledWith(rooms, undefined);
+    const tracking = { receivedAt: Date.now(), currentArea: 11 };
+    cloud.onRoomUpdate.mock.calls[0][1]([], tracking);
+    expect(discoveredDevice.updateRooms).toHaveBeenLastCalledWith([], tracking);
     expect(saved.get('rooms_vacuum-1')).toEqual(rooms);
 
     vi.spyOn(platform as any, 'saveCachedRooms').mockRejectedValueOnce(new Error('cache failed'));
