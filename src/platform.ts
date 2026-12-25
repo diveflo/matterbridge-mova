@@ -91,6 +91,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     }
 
     this.log.info('Mova Platform initialized');
+    this.log.info('Room tracking enabled for live MOVA maps');
   }
 
   override async onStart(reason?: string): Promise<void> {
@@ -143,9 +144,10 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
       });
 
       // Register room update callback (for when rooms are received via MQTT)
-      this.cloud.onRoomUpdate(did, (rooms: RoomInfo[]) => {
-        this.log.info(`Received ${rooms.length} rooms via MQTT for ${device.name}`);
-        device.updateRooms(rooms);
+      this.cloud.onRoomUpdate(did, (rooms, tracking) => {
+        if (this.pollingStopped) return;
+        device.updateRooms(rooms, tracking);
+        if (!rooms.length) return; // A live position can arrive without a new room list.
         // Persist rooms to storage for future startups
         this.saveCachedRooms(did, rooms).catch((err) => this.log.debug(`Failed to save rooms: ${err}`));
       });

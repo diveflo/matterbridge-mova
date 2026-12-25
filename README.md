@@ -19,7 +19,11 @@ The plugin exposes supported MOVA robots as Matter 1.4 Robotic Vacuum Cleaner de
 
 Select one room in Apple Home and start cleaning. The plugin marks the room as operating once MOVA reports cleaning. If MOVA confirms a segment clean and has supplied no position, the plugin infers the current room from that single target. A reported position takes priority. The text and room indicators shown in Home depend on the controller.
 
-An empty selection means unrestricted cleaning. During multi-room and whole-home runs, the plugin never guesses the cleaning order. It needs room telemetry to identify the active room. Live tracking from MOVA map coordinates is still unavailable.
+An empty selection means unrestricted cleaning. For multi-room and whole-home jobs, the plugin reads the robot's position from live map updates and looks up the room on the saved map. It uses MOVA's completed and pending room lists when available. Moving through a doorway alone does not mark the previous room complete.
+
+Tracking uses the existing MQTT messages and map downloads. If those messages arrive minutes apart, Apple Home can lag behind the robot. Some models may omit position or task data. The plugin leaves unknown rooms pending and never assumes that cleaning follows selection order.
+
+To check a two-room run, restart Matterbridge and look for `Room tracking enabled for live MOVA maps`. Filter the log for `Room tracking`. For example, `current=2, completed=[3], pending=[2]` means room 3 is finished and the robot is in room 2. A `null` list means the update supplied no list. An empty list means the robot supplied a list with no room IDs. The diagnostic lines omit coordinates and map images.
 
 ## Known Limitations
 
