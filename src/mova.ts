@@ -168,7 +168,10 @@ export async function discoverAndRegisterDevices(
   async function runOptimisticCloudCommand(description: string, command: () => Promise<boolean>, rollback: () => void): Promise<void> {
     try {
       const success = await command();
-      if (success) return;
+      if (success) {
+        platform.refreshAfterCommand(device.did);
+        return;
+      }
       log.warn(`${description} failed; reverting optimistic Matter state`);
     } catch (error) {
       log.error(`${description} failed: ${error}`);
@@ -225,7 +228,7 @@ export async function discoverAndRegisterDevices(
   // Identify command (locate vacuum)
   rvc.addCommandHandler('identify', async () => {
     log.info(`Identify command for ${device.name}`);
-    await cloud.locate(device.did);
+    if (await cloud.locate(device.did)) platform.refreshAfterCommand(device.did);
   });
 
   // changeToMode command handler - shared by RvcRunMode and RvcCleanMode clusters
@@ -333,6 +336,7 @@ export async function discoverAndRegisterDevices(
       rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
       trackedOperationalState = RvcOperationalStateValue.Paused;
       rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
+      platform.refreshAfterCommand(device.did);
     }
   });
 
@@ -346,6 +350,7 @@ export async function discoverAndRegisterDevices(
       rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
       trackedOperationalState = RvcOperationalStateValue.Running;
       rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
+      platform.refreshAfterCommand(device.did);
     }
   });
 

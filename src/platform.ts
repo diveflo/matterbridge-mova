@@ -27,6 +27,8 @@ const STORAGE_KEYS = {
 
 // Adaptive polling configuration
 const POLLING_INTERVALS = {
+  // MQTT delivers live updates. Periodically reconcile with the cloud.
+  mqtt: 15 * 60,
   // Active states: cleaning, returning, etc. - poll more frequently
   active: 15, // seconds
   // Idle states: docked, charging, sleeping - poll less frequently
@@ -59,7 +61,10 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
   private devices: Map<string, MovaVacuumDevice> = new Map();
   private cloudDevices: Map<string, MovaDevice> = new Map(); // Store original cloud device data
   private statusInterval: NodeJS.Timeout | null = null;
-  private devicePollingTimers: Map<string, NodeJS.Timeout> = new Map(); // Per-device adaptive polling timers
+  // A null timer means the poll is in flight and must not be duplicated.
+  private devicePollingTimers = new Map<string, NodeJS.Timeout | null>();
+  private mqttConnected = new Set<string>();
+  private pendingCommandRefresh = new Set<string>();
   private refreshInterval: number;
   private lastDeviceState: Map<string, MovaState> = new Map(); // Track state for adaptive polling
   private pollingStopped = false;
@@ -122,27 +127,17 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
   override async onConfigure(): Promise<void> {
     await super.onConfigure();
     this.log.info('onConfigure called');
+    if (this.statusInterval || this.pollingStopped) return;
 
     // Start status polling
     this.startStatusPolling();
 
     // Configure each device
     for (const [did, device] of this.devices) {
+      if (this.pollingStopped) return;
       this.log.info(`Configuring device: ${device.name} (${did})`);
 
-      // Get the original cloud device data (includes bindDomain)
-      const cloudDevice = this.cloudDevices.get(did);
-      if (cloudDevice) {
-        // Try to connect MQTT for real-time updates (uses uid/key from login)
-        const mqttConnected = await this.cloud.connectMqtt(cloudDevice);
-        if (mqttConnected) {
-          this.log.info(`MQTT connected for ${device.name}`);
-        } else {
-          this.log.info(`Using cloud polling for ${device.name}`);
-        }
-      }
-
-      // Register status callback for updates (MQTT or cloud polling)
+      // Register callbacks before subscribing so we don't miss the first update.
       this.cloud.onDeviceStatus(did, (status: DeviceStatus) => {
         this.handleDeviceStatus(did, status);
       });
@@ -154,6 +149,18 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
         // Persist rooms to storage for future startups
         this.saveCachedRooms(did, rooms).catch((err) => this.log.debug(`Failed to save rooms: ${err}`));
       });
+
+      const cloudDevice = this.cloudDevices.get(did);
+      if (cloudDevice) {
+        const connected = await this.cloud.connectMqtt(cloudDevice, (ready) => {
+          if (this.pollingStopped || this.mqttConnected.has(did) === ready) return;
+          if (ready) this.mqttConnected.add(did);
+          else this.mqttConnected.delete(did);
+          this.log.info(`MQTT ${ready ? 'connected' : 'disconnected'} for ${device.name}, polling every ${this.pollInterval(did)}s`);
+          this.scheduleDevicePoll(did);
+        });
+        if (!connected) this.log.info(`Using cloud polling for ${device.name}`);
+      }
     }
   }
 
@@ -174,10 +181,12 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
 
     // Stop all device polling timers
     for (const [did, timer] of this.devicePollingTimers) {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       this.log.debug(`Stopped polling timer for ${did}`);
     }
     this.devicePollingTimers.clear();
+    this.mqttConnected.clear();
+    this.pendingCommandRefresh.clear();
     this.lastDeviceState.clear();
 
     // Disconnect from cloud
@@ -280,6 +289,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
 
         if (device) {
           this.devices.set(cloudDevice.did, device);
+          if (status) this.lastDeviceState.set(cloudDevice.did, status.state);
           this.cloudDevices.set(cloudDevice.did, cloudDevice); // Store original cloud device data
         }
       } catch (error) {
@@ -295,15 +305,11 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
    * Each device gets its own polling timer that adjusts based on state.
    */
   private startStatusPolling(): void {
-    if (this.statusInterval || this.pollingStopped) {
-      return;
-    }
-
     this.log.info('Starting adaptive status polling');
 
     // Start polling for each device
     for (const [did] of this.devices) {
-      this.scheduleDevicePoll(did, POLLING_INTERVALS.idle);
+      this.scheduleDevicePoll(did);
     }
 
     // Also keep a fallback interval to ensure all devices are polled periodically
@@ -312,56 +318,53 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
       for (const [did] of this.devices) {
         // Only poll if no device-specific timer is active (safety net)
         if (!this.devicePollingTimers.has(did)) {
-          this.scheduleDevicePoll(did, POLLING_INTERVALS.idle);
+          this.scheduleDevicePoll(did);
         }
       }
     }, this.refreshInterval * 1000);
   }
 
-  /**
-   * Schedule a single poll for a device with the given interval.
-   * After polling, reschedules based on the device's current state.
-   */
-  private scheduleDevicePoll(did: string, intervalSeconds: number): void {
+  private pollInterval(did: string): number {
+    if (this.mqttConnected.has(did)) return POLLING_INTERVALS.mqtt;
+    if (ACTIVE_STATES.has(this.lastDeviceState.get(did) ?? MovaState.Unknown)) return POLLING_INTERVALS.active;
+    return Math.max(this.refreshInterval, POLLING_INTERVALS.idle);
+  }
+
+  /** Refresh once after the complete Matter command, including any setup actions. */
+  refreshAfterCommand(did: string): void {
+    if (this.pollingStopped || !this.devices.has(did)) return;
+    this.pendingCommandRefresh.add(did);
+    this.scheduleDevicePoll(did);
+  }
+
+  private scheduleDevicePoll(did: string): void {
     if (this.pollingStopped || !this.devices.has(did)) return;
 
-    // Clear any existing timer for this device
     const existingTimer = this.devicePollingTimers.get(did);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-    }
+    if (existingTimer === null) return; // The running poll will schedule the next one.
+    if (existingTimer) clearTimeout(existingTimer);
 
+    const intervalSeconds = this.pendingCommandRefresh.has(did) ? 0 : this.pollInterval(did);
     const timer = setTimeout(async () => {
-      this.devicePollingTimers.delete(did);
       if (this.pollingStopped) return;
+      this.devicePollingTimers.set(did, null);
+      this.pendingCommandRefresh.delete(did);
 
       try {
         const status = await this.cloud.getDeviceProperties(did);
-        if (this.pollingStopped) return;
+        if (this.pollingStopped || this.pendingCommandRefresh.has(did)) return;
         if (status) {
           this.handleDeviceStatus(did, status);
-
-          // Determine next poll interval based on state
-          const isActive = ACTIVE_STATES.has(status.state);
-          const nextInterval = isActive ? POLLING_INTERVALS.active : Math.max(this.refreshInterval, POLLING_INTERVALS.idle);
-
-          // Log interval changes
-          const lastState = this.lastDeviceState.get(did);
-          if (lastState !== undefined && ACTIVE_STATES.has(lastState) !== isActive) {
-            this.log.info(`Device ${did} state changed: polling interval now ${nextInterval}s (${isActive ? 'active' : 'idle'})`);
-          }
-
-          this.lastDeviceState.set(did, status.state);
-          this.scheduleDevicePoll(did, nextInterval);
         } else {
-          // On failure, retry with idle interval
-          this.scheduleDevicePoll(did, Math.max(this.refreshInterval, POLLING_INTERVALS.idle));
+          this.lastDeviceState.delete(did);
         }
       } catch (error) {
         if (this.pollingStopped) return;
         this.log.error(`Failed to get status for ${did}: ${error}`);
-        // On error, retry with idle interval
-        this.scheduleDevicePoll(did, Math.max(this.refreshInterval, POLLING_INTERVALS.idle));
+        this.lastDeviceState.delete(did);
+      } finally {
+        this.devicePollingTimers.delete(did);
+        this.scheduleDevicePoll(did);
       }
     }, intervalSeconds * 1000);
 
@@ -380,6 +383,13 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     const device = this.devices.get(did);
     if (!device) {
       return;
+    }
+
+    const previousInterval = this.pollInterval(did);
+    this.lastDeviceState.set(did, status.state);
+    const nextInterval = this.pollInterval(did);
+    if (previousInterval !== nextInterval) {
+      this.log.info(`Device ${did} state changed: polling interval now ${nextInterval}s (${ACTIVE_STATES.has(status.state) ? 'active' : 'idle'})`);
     }
 
     this.log.debug(`Status update for ${device.name}: state=${status.state}, status=${status.status}, battery=${status.battery}%`);

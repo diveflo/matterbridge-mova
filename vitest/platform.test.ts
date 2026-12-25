@@ -36,8 +36,8 @@ const mocks = vi.hoisted(() => {
     public getRoomInfo = vi.fn(async () => []);
     public tryFetchMapOnStartup = vi.fn(async () => false);
     public getCachedRooms = vi.fn(() => []);
-    public getDeviceProperties = vi.fn(async () => null);
-    public connectMqtt = vi.fn(async () => false);
+    public getDeviceProperties = vi.fn(async (_did: string): Promise<DeviceStatus | null> => null);
+    public connectMqtt = vi.fn(async (_device: MovaDevice, _onConnectionChange: (ready: boolean) => void) => false);
     public onDeviceStatus = vi.fn();
     public onRoomUpdate = vi.fn();
     public disconnect = vi.fn(async () => {});
@@ -227,7 +227,7 @@ describe('MOVA platform lifecycle', () => {
     cloud.getRoomInfo.mockResolvedValueOnce([]);
     cloud.tryFetchMapOnStartup.mockResolvedValueOnce(true);
     cloud.getCachedRooms.mockReturnValueOnce(rooms as never);
-    cloud.getDeviceProperties.mockResolvedValueOnce(status as never);
+    cloud.getDeviceProperties.mockResolvedValueOnce(status);
     mocks.discoverAndRegisterDevices.mockResolvedValueOnce(discoveredDevice);
 
     await platform.onStart('test');
@@ -306,7 +306,10 @@ describe('MOVA platform lifecycle', () => {
     };
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);
     (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
-    cloud.connectMqtt.mockResolvedValueOnce(true);
+    cloud.connectMqtt.mockImplementationOnce(async (_, onConnectionChange) => {
+      onConnectionChange(true);
+      return true;
+    });
 
     await platform.onConfigure();
     const statusCallback = cloud.onDeviceStatus.mock.calls[0]?.[1] as (status: DeviceStatus) => void;
@@ -317,8 +320,8 @@ describe('MOVA platform lifecycle', () => {
     roomCallback(rooms);
     await Promise.resolve();
 
-    expect(cloud.connectMqtt).toHaveBeenCalledWith(cloudDevice);
-    expect(log.info).toHaveBeenCalledWith(`MQTT connected for ${discoveredDevice.name}`);
+    expect(cloud.connectMqtt).toHaveBeenCalledWith(cloudDevice, expect.any(Function));
+    expect(log.info).toHaveBeenCalledWith(`MQTT connected for ${discoveredDevice.name}, polling every 900s`);
     expect(discoveredDevice.updateStatus).toHaveBeenCalledWith(activeStatus);
     expect(discoveredDevice.updateRooms).toHaveBeenCalledWith(rooms);
     expect(saved.get('rooms_vacuum-1')).toEqual(rooms);
@@ -328,6 +331,89 @@ describe('MOVA platform lifecycle', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(log.debug).toHaveBeenCalledWith('Failed to save rooms: Error: cache failed');
+  });
+
+  it('limits active MQTT devices to 96 scheduled checks per day while other devices poll independently', async () => {
+    const { platform, cloud } = createPlatform();
+    (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+    (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
+    (platform as any).devices.set('vacuum-2', { ...discoveredDevice, did: 'vacuum-2', updateStatus: vi.fn() });
+    cloud.getDeviceProperties.mockImplementation(async (did) => (did === cloudDevice.did ? activeStatus : null));
+    cloud.connectMqtt.mockImplementationOnce(async (_, onConnectionChange) => {
+      onConnectionChange(true);
+      return true;
+    });
+
+    await platform.onConfigure();
+    cloud.onDeviceStatus.mock.calls[0][1](activeStatus);
+    await vi.advanceTimersByTimeAsync(899_999);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledWith('vacuum-2');
+    expect(cloud.getDeviceProperties).not.toHaveBeenCalledWith(cloudDevice.did);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledWith(cloudDevice.did);
+    await vi.advanceTimersByTimeAsync(86_400_000 - 900_000);
+    expect(cloud.getDeviceProperties.mock.calls.filter(([did]) => did === cloudDevice.did)).toHaveLength(96);
+  });
+
+  it('replaces the timer on disconnect and reconnect, including after an initial MQTT failure', async () => {
+    const { platform, cloud } = createPlatform({ refreshInterval: 300 });
+    (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+    (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
+    await platform.onConfigure();
+    const connectionChanged = cloud.connectMqtt.mock.calls[0][1];
+    const publish = cloud.onDeviceStatus.mock.calls[0][1];
+    connectionChanged(true);
+    publish(activeStatus);
+    connectionChanged(false);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(cloud.getDeviceProperties).not.toHaveBeenCalled();
+    connectionChanged(false); // close after offline must not postpone the poll
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+
+    connectionChanged(true);
+    publish({ ...activeStatus, state: MovaState.Charging });
+    await vi.advanceTimersByTimeAsync(899_999);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    connectionChanged(false);
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+    await platform.onShutdown();
+    connectionChanged(true);
+    platform.refreshAfterCommand(cloudDevice.did);
+    await vi.advanceTimersByTimeAsync(900_000);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes immediately after commands and queues a single fresh read behind an in-flight poll', async () => {
+    const { platform, cloud } = createPlatform();
+    (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+    (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
+    await platform.onConfigure();
+    const connectionChanged = cloud.connectMqtt.mock.calls[0][1];
+    connectionChanged(true);
+    let finishPoll!: (status: DeviceStatus) => void;
+    const pending = new Promise<DeviceStatus>((resolve) => {
+      finishPoll = resolve;
+    });
+    cloud.getDeviceProperties.mockReturnValueOnce(pending).mockResolvedValue(activeStatus);
+    platform.refreshAfterCommand(cloudDevice.did);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledExactlyOnceWith(cloudDevice.did);
+    platform.refreshAfterCommand(cloudDevice.did);
+    platform.refreshAfterCommand(cloudDevice.did);
+    connectionChanged(false);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    connectionChanged(true);
+    finishPoll({ ...activeStatus, state: MovaState.Idle });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+    expect(discoveredDevice.updateStatus).toHaveBeenCalledExactlyOnceWith(activeStatus);
+    await vi.advanceTimersByTimeAsync(899_998);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
   });
 
   it('uses polling when MQTT is unavailable and repairs a missing device timer', async () => {
@@ -347,7 +433,7 @@ describe('MOVA platform lifecycle', () => {
     await vi.advanceTimersByTimeAsync(120_000);
 
     expect((platform as any).devicePollingTimers.has(cloudDevice.did)).toBe(true);
-    (platform as any).scheduleDevicePoll(cloudDevice.did, 120);
+    (platform as any).scheduleDevicePoll(cloudDevice.did);
     expect((platform as any).devicePollingTimers.has(cloudDevice.did)).toBe(true);
 
     (platform as any).handleDeviceStatus('unknown-device', activeStatus);
@@ -357,7 +443,7 @@ describe('MOVA platform lifecycle', () => {
   it('polls active devices more frequently and idle devices less frequently', async () => {
     const { platform, cloud, log } = createPlatform({ refreshInterval: 120 });
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);
-    cloud.getDeviceProperties.mockResolvedValueOnce(activeStatus as never).mockResolvedValueOnce({ ...activeStatus, state: MovaState.Idle, status: MovaStatus.Idle } as never);
+    cloud.getDeviceProperties.mockResolvedValueOnce(activeStatus).mockResolvedValueOnce({ ...activeStatus, state: MovaState.Idle, status: MovaStatus.Idle });
 
     await platform.onConfigure();
     await vi.advanceTimersByTimeAsync(120_000);
@@ -407,7 +493,7 @@ describe('MOVA platform lifecycle', () => {
     const pendingStatus = new Promise<DeviceStatus | null>((resolve) => {
       resolveStatus = resolve;
     });
-    cloud.getDeviceProperties.mockReturnValueOnce(pendingStatus as never);
+    cloud.getDeviceProperties.mockReturnValueOnce(pendingStatus);
 
     await platform.onConfigure();
     vi.advanceTimersByTime(120_000);
@@ -418,7 +504,7 @@ describe('MOVA platform lifecycle', () => {
 
     expect(discoveredDevice.updateStatus).not.toHaveBeenCalled();
     expect((platform as any).devicePollingTimers.size).toBe(0);
-    (platform as any).scheduleDevicePoll(cloudDevice.did, 120);
+    (platform as any).scheduleDevicePoll(cloudDevice.did);
     expect((platform as any).devicePollingTimers.size).toBe(0);
   });
 });

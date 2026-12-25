@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { MIOT_ACTIONS, MIOT_ACTION_PARAMS, MIOT_PROPERTIES, MOVA_DEVICE_LIST_ENDPOINT, MOVA_STATUS_VALUES } from '../src/constants.js';
 import { MovaCloudProtocol } from '../src/movaCloud.js';
 import { parseRoomsFromMapData } from '../src/mapParser.js';
 import { MovaCleaningMode, MovaErrorCode, MovaFanSpeed, MovaState, MovaStatus, MovaWaterFlow } from '../src/types.js';
+
+const connect = vi.hoisted(() => vi.fn());
+vi.mock('mqtt', () => ({ connect }));
 
 function createLog() {
   return {
@@ -154,6 +159,91 @@ describe('MOVA cloud response parsing', () => {
     if (!firstRoom) throw new Error('Expected a cached room');
     firstRoom.name = 'Mutated outside the cache';
     expect(cloud.getCachedRooms('vacuum-1')[0]?.name).toBe('Kitchen');
+  });
+});
+
+describe('MOVA MQTT status updates', () => {
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  async function startMqtt() {
+    vi.useFakeTimers();
+    const cloud = createCloud();
+    (cloud as any).session = { userId: 'owner-1', mqttKey: 'key', token: 'token', country: 'eu' };
+    const client = Object.assign(new EventEmitter(), {
+      connected: true,
+      subscribe: vi.fn(),
+      publish: vi.fn(),
+      end: vi.fn(),
+    });
+    connect.mockReturnValueOnce(client);
+    const onConnectionChange = vi.fn();
+    const result = cloud.connectMqtt(
+      { did: 'vacuum-1', name: 'S70', model: 'mova.vacuum.s70', bindDomain: 'eu.iot.mova-tech.com', mac: '', ownerId: 'owner-1', online: true },
+      onConnectionChange,
+    );
+    await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    client.emit('connect');
+    return { cloud, client, onConnectionChange, result };
+  }
+
+  it('requires a granted subscription on each connection and stops reconnecting clients on shutdown', async () => {
+    const { cloud, client, onConnectionChange, result } = await startMqtt();
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ resubscribe: false }));
+    expect(onConnectionChange).not.toHaveBeenCalled();
+    client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    await expect(result).resolves.toBe(true);
+    expect(onConnectionChange).toHaveBeenLastCalledWith(true);
+
+    client.connected = false;
+    client.emit('offline');
+    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+    client.emit('close');
+    client.connected = true;
+    client.emit('connect');
+    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+    client.subscribe.mock.calls[1][2](new Error('wildcard denied'), [], { granted: [0, 128, 128] });
+    expect(onConnectionChange).toHaveBeenLastCalledWith(true);
+    client.connected = false;
+    client.emit('close');
+    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+    await cloud.disconnect();
+    expect(client.end).toHaveBeenCalledOnce();
+  });
+
+  it('keeps fallback polling when subscriptions fail and ignores late grants after shutdown', async () => {
+    const { cloud, client, onConnectionChange, result } = await startMqtt();
+    client.subscribe.mock.calls[0][2](new Error('denied'), [], { granted: [128, 128, 128] });
+    await expect(result).resolves.toBe(false);
+    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+    client.emit('connect');
+    await cloud.disconnect();
+    client.subscribe.mock.calls[1][2](null, [{ qos: 0 }]);
+    expect(onConnectionChange).not.toHaveBeenCalledWith(true);
+  });
+
+  it('merges partial suction and battery reports into the cached state without cloud requests', async () => {
+    const { cloud, client, result } = await startMqtt();
+    client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    await result;
+    const getStatus = vi.spyOn(cloud, 'getDeviceProperties');
+    const publish = vi.fn();
+    cloud.onDeviceStatus('vacuum-1', publish);
+    const report = (...params: unknown[]) => client.emit('message', '/status/vacuum-1/', Buffer.from(JSON.stringify({ data: { params } })));
+    report(prop(4, 4, MovaFanSpeed.Max));
+    expect(publish).not.toHaveBeenCalled();
+    report(prop(2, 1, MovaState.Cleaning), prop(4, 1, MovaStatus.Sweeping));
+    report(prop(4, 4, MovaFanSpeed.Max));
+    report(prop(3, 1, 81));
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ state: MovaState.Cleaning, status: MovaStatus.Sweeping, fanSpeed: MovaFanSpeed.Max, battery: 81 }));
+    publish.mockClear();
+    report(prop(4, 4, MovaFanSpeed.Max));
+    report(prop(3, 1, 81));
+    expect(publish).not.toHaveBeenCalled();
+    expect(getStatus).not.toHaveBeenCalled();
+    await cloud.disconnect();
   });
 });
 
