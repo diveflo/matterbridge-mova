@@ -16,7 +16,17 @@ export default defineConfig({
     coverage: {
       provider: 'v8', // default, but explicit
       reporter: ['text', 'lcov'],
-      include: ['src/cleaningResult.ts', 'src/constants.ts', 'src/mapParser.ts', 'src/mova.ts', 'src/platform.ts', 'src/rvcModes.ts', 'src/serviceArea.ts', 'src/module.ts'],
+      include: [
+        'src/cleaningResult.ts',
+        'src/constants.ts',
+        'src/mapParser.ts',
+        'src/miot.ts',
+        'src/mova.ts',
+        'src/platform.ts',
+        'src/rvcModes.ts',
+        'src/serviceArea.ts',
+        'src/module.ts',
+      ],
       exclude: [
         // Exclude test files that may live under src
         'src/**/*.test.{ts,tsx,js,jsx}',

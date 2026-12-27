@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { MqttClient } from 'mqtt';
 import { AnsiLogger } from 'matterbridge/logger';
@@ -15,7 +16,6 @@ import {
   type AuthResult,
   type CloudSession,
   type MovaDevice,
-  type MiotProperty,
   type DeviceStatus,
   type MovaCountry,
   type RoomInfo,
@@ -24,9 +24,7 @@ import {
   MovaState,
   MovaStatus,
   MovaFanSpeed,
-  MovaWaterFlow,
   MovaCleaningMode,
-  MovaErrorCode,
 } from './types.js';
 import {
   getMovaApiUrl,
@@ -49,9 +47,13 @@ import {
 } from './constants.js';
 import { parseRoomCleaningResult } from './cleaningResult.js';
 import { MovaMapReader } from './mapParser.js';
+import { checkDeviceReply, mergeStatus } from './miot.js';
 
 // Buffer time before token expiry to trigger refresh (5 minutes)
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+// A read shares a single budget across attempts, response bodies and backoff.
+const REQUEST_TIMEOUT_MS = 15_000;
 
 // Retry configuration
 const RETRY_CONFIG = {
@@ -68,6 +70,8 @@ export class MovaCloudProtocol {
   private session: CloudSession | null = null;
   private mqttClients: Map<string, MqttClient> = new Map();
   private messageId = 0;
+  private shutdown = new AbortController();
+  private activePolls = new Map<string, AbortController>();
   private pendingRequests: Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }> = new Map();
   private deviceStatusCallbacks: Map<string, (status: DeviceStatus) => void> = new Map();
   private deviceOwnerIds: Map<string, string> = new Map(); // Map device ID to owner/master UID
@@ -78,6 +82,10 @@ export class MovaCloudProtocol {
 
   constructor(log: AnsiLogger) {
     this.log = log;
+  }
+
+  private requestSignal(): AbortSignal {
+    return AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
   }
 
   /**
@@ -113,12 +121,13 @@ export class MovaCloudProtocol {
       return this.refreshPromise;
     }
 
-    this.refreshPromise = this.reauthenticate();
+    const refresh = this.reauthenticate();
+    this.refreshPromise = refresh;
 
     try {
-      return await this.refreshPromise;
+      return await refresh;
     } finally {
-      this.refreshPromise = null;
+      if (this.refreshPromise === refresh) this.refreshPromise = null;
     }
   }
 
@@ -143,6 +152,8 @@ export class MovaCloudProtocol {
    * @param country
    */
   async login(username: string, password: string, country: MovaCountry): Promise<AuthResult> {
+    if (this.shutdown.signal.aborted) this.shutdown = new AbortController();
+    const signal = this.requestSignal();
     this.log.info(`Logging in to Mova Cloud (${country})...`);
 
     try {
@@ -181,12 +192,12 @@ export class MovaCloudProtocol {
         method: 'POST',
         headers,
         body: loginBody,
+        signal,
       });
 
       if (!response.ok) {
-        const text = await response.text();
-        this.log.error(`Login failed: ${response.status} ${text}`);
-        return { success: false, error: `Login failed: ${response.status} - ${text}` };
+        await response.body?.cancel();
+        return { success: false, error: `Login failed: HTTP ${response.status}` };
       }
 
       const data = (await response.json()) as {
@@ -204,6 +215,7 @@ export class MovaCloudProtocol {
         msg?: string;
       };
 
+      signal.throwIfAborted();
       if (!data.access_token) {
         return { success: false, error: data.msg || 'No access token received' };
       }
@@ -242,10 +254,12 @@ export class MovaCloudProtocol {
    * Make authenticated API call.
    *
    * @param endpoint
-   * @param method
+   * @param operation - MOVA uses POST for reads and writes. Only reads can be repeated safely.
    * @param body
+   * @param signal - Shared when several requests form a single lookup.
    */
-  private async apiCall<T>(endpoint: string, method: 'GET' | 'POST' = 'GET', body?: Record<string, unknown>): Promise<T | null> {
+  private async apiCall<T>(endpoint: string, operation: 'read' | 'write', body?: Record<string, unknown>, signal = this.requestSignal()): Promise<T | null> {
+    if (signal.aborted) return null;
     if (!this.session) {
       this.log.error('No active session');
       return null;
@@ -253,7 +267,8 @@ export class MovaCloudProtocol {
 
     // Ensure token is valid before making API call
     const tokenValid = await this.ensureValidToken();
-    if (!tokenValid) {
+    if (signal.aborted) return null;
+    if (!tokenValid || !this.session) {
       this.log.error('Failed to ensure valid token');
       return null;
     }
@@ -280,53 +295,44 @@ export class MovaCloudProtocol {
     }
 
     const options: RequestInit = {
-      method,
+      method: 'POST',
       headers,
+      body: body && JSON.stringify(body),
+      signal,
+      // 307/308 redirects would also replay the original POST.
+      redirect: operation === 'write' ? 'error' : 'follow',
     };
-
-    if (body) {
-      options.body = JSON.stringify(body);
-    }
-
-    // Retry with exponential backoff
-    let lastError: Error | null = null;
-    for (let attempt = 0; attempt <= RETRY_CONFIG.maxRetries; attempt++) {
+    const retries = operation === 'read' ? RETRY_CONFIG.maxRetries : 0;
+    for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         if (attempt > 0) {
-          // Exponential backoff: baseDelay * 2^(attempt-1) with jitter
-          const delay = Math.min(RETRY_CONFIG.baseDelayMs * Math.pow(2, attempt - 1), RETRY_CONFIG.maxDelayMs);
-          const jitter = delay * 0.2 * Math.random(); // Add up to 20% jitter
-          this.log.debug(`Retry attempt ${attempt}/${RETRY_CONFIG.maxRetries} after ${Math.round(delay + jitter)}ms`);
-          await new Promise((resolve) => setTimeout(resolve, delay + jitter));
+          const base = Math.min(RETRY_CONFIG.baseDelayMs * 2 ** (attempt - 1), RETRY_CONFIG.maxDelayMs);
+          await delay(base * (1 + Math.random() * 0.2), undefined, { signal });
         }
-
         const response = await fetch(url, options);
-
-        // Check if we should retry based on status code
         if (!response.ok) {
-          if (RETRYABLE_STATUS_CODES.has(response.status) && attempt < RETRY_CONFIG.maxRetries) {
-            lastError = new Error(`HTTP ${response.status}`);
-            this.log.warn(`API call got ${response.status}, will retry...`);
+          await response.body?.cancel();
+          if (RETRYABLE_STATUS_CODES.has(response.status) && attempt < retries) {
+            this.log.warn(`Cloud read got HTTP ${response.status}, retrying`);
             continue;
           }
-          const text = await response.text();
-          this.log.error(`API call failed: ${response.status} - ${text}`);
+          this.log.error(`Cloud ${operation} failed with HTTP ${response.status}`);
           return null;
         }
-
-        return (await response.json()) as T;
+        const result = (await response.json()) as T;
+        return signal.aborted ? null : result;
       } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-
-        // Network errors are retryable
-        if (attempt < RETRY_CONFIG.maxRetries) {
-          this.log.warn(`API call error (attempt ${attempt + 1}): ${lastError.message}`);
-          continue;
+        if (signal.aborted) {
+          this.log.debug(`Cloud ${operation} cancelled: ${signal.reason}`);
+          return null;
         }
+        if (attempt === retries) {
+          this.log.error(`Cloud ${operation} failed: ${error}`);
+          return null;
+        }
+        this.log.warn(`Cloud read failed (attempt ${attempt + 1}), retrying: ${error}`);
       }
     }
-
-    this.log.error(`API call failed after ${RETRY_CONFIG.maxRetries + 1} attempts: ${lastError?.message}`);
     return null;
   }
 
@@ -360,14 +366,13 @@ export class MovaCloudProtocol {
     }
 
     // Call device list endpoint with pagination, then retry the MOVAhome no-body shape if needed.
-    let response = await this.apiCall<DeviceListResponse>(MOVA_DEVICE_LIST_ENDPOINT, 'POST', {
-      page: 1,
-      pageSize: 100,
-    });
+    const signal = this.requestSignal();
+    let response = await this.apiCall<DeviceListResponse>(MOVA_DEVICE_LIST_ENDPOINT, 'read', { page: 1, pageSize: 100 }, signal);
 
-    if (!response?.data?.page?.records) {
-      response = await this.apiCall<DeviceListResponse>(MOVA_DEVICE_LIST_ENDPOINT, 'POST');
+    if (!signal.aborted && !response?.data?.page?.records) {
+      response = await this.apiCall<DeviceListResponse>(MOVA_DEVICE_LIST_ENDPOINT, 'read', undefined, signal);
     }
+    if (signal.aborted) return [];
 
     if (!response?.data?.page?.records) {
       this.log.debug('No devices found in response');
@@ -438,67 +443,25 @@ export class MovaCloudProtocol {
       { siid: MIOT_PROPERTIES.dirtyWaterTankStatus.siid, piid: MIOT_PROPERTIES.dirtyWaterTankStatus.piid },
     ];
 
+    // A newer poll, a command or a live update supersedes this snapshot. Check
+    // again after the await in case the reply was already queued on cancellation.
+    this.activePolls.get(did)?.abort();
+    const poll = new AbortController();
+    this.activePolls.set(did, poll);
+    const signal = AbortSignal.any([this.requestSignal(), poll.signal]);
     try {
-      // Use cloud command API with get_properties method
-      const response = await this.sendCloudCommand(did, 'get_properties', props);
-
-      // Response can be: array directly, or object with {id, result: array}
-      let results: Array<{ siid: number; piid: number; value?: unknown; code?: number }>;
-
-      if (Array.isArray(response)) {
-        results = response;
-      } else if (response && typeof response === 'object' && 'result' in response) {
-        const wrapped = response as { result: unknown[] };
-        if (Array.isArray(wrapped.result)) {
-          results = wrapped.result as typeof results;
-        } else {
-          this.log.debug(`No valid result array in response: ${JSON.stringify(response)}`);
-          return null;
-        }
-      } else {
-        return null;
-      }
-
-      const getValue = (siid: number, piid: number): unknown => {
-        const prop = results.find((p) => p.siid === siid && p.piid === piid && p.code === 0);
-        return prop?.value;
-      };
-
-      // Parse accessory status (1 = installed, 0 = not installed)
-      const waterTankRaw = getValue(MIOT_PROPERTIES.waterTankInstalled.siid, MIOT_PROPERTIES.waterTankInstalled.piid);
-      const mopPadRaw = getValue(MIOT_PROPERTIES.mopPadInstalled.siid, MIOT_PROPERTIES.mopPadInstalled.piid);
-
-      const status: DeviceStatus = {
-        state: (getValue(MIOT_PROPERTIES.operatingMode.siid, MIOT_PROPERTIES.operatingMode.piid) as MovaState) ?? MovaState.Unknown,
-        status: (getValue(MIOT_PROPERTIES.deviceStatus.siid, MIOT_PROPERTIES.deviceStatus.piid) as MovaStatus) ?? MovaStatus.Unknown,
-        battery: (getValue(MIOT_PROPERTIES.batteryLevel.siid, MIOT_PROPERTIES.batteryLevel.piid) as number) ?? 0,
-        fanSpeed: (getValue(MIOT_PROPERTIES.suctionLevel.siid, MIOT_PROPERTIES.suctionLevel.piid) as MovaFanSpeed) ?? MovaFanSpeed.Standard,
-        waterFlow: (getValue(MIOT_PROPERTIES.waterFlow.siid, MIOT_PROPERTIES.waterFlow.piid) as MovaWaterFlow) ?? MovaWaterFlow.Medium,
-        cleaningMode: getValue(MIOT_PROPERTIES.cleaningMode.siid, MIOT_PROPERTIES.cleaningMode.piid) as MovaCleaningMode | undefined,
-        errorCode: (getValue(MIOT_PROPERTIES.deviceFault.siid, MIOT_PROPERTIES.deviceFault.piid) as MovaErrorCode) ?? MovaErrorCode.None,
-        // Accessory status (convert to boolean, may be undefined if not supported)
-        waterTankInstalled: waterTankRaw !== undefined ? waterTankRaw === 1 : undefined,
-        mopPadInstalled: mopPadRaw !== undefined ? mopPadRaw === 1 : undefined,
-        // Dock/base station status (model-dependent, may be undefined)
-        dustCollectionStatus: getValue(MIOT_PROPERTIES.dustCollectionStatus.siid, MIOT_PROPERTIES.dustCollectionStatus.piid) as number | undefined,
-        cleanWaterTankStatus: getValue(MIOT_PROPERTIES.cleanWaterTankStatus.siid, MIOT_PROPERTIES.cleanWaterTankStatus.piid) as number | undefined,
-        dirtyWaterTankStatus: getValue(MIOT_PROPERTIES.dirtyWaterTankStatus.siid, MIOT_PROPERTIES.dirtyWaterTankStatus.piid) as number | undefined,
-      };
-
-      // Log core status with optional accessory info
-      const accessoryInfo = [];
-      if (status.waterTankInstalled !== undefined) accessoryInfo.push(`waterTank=${status.waterTankInstalled}`);
-      if (status.mopPadInstalled !== undefined) accessoryInfo.push(`mopPad=${status.mopPadInstalled}`);
-      const accessoryStr = accessoryInfo.length > 0 ? `, ${accessoryInfo.join(', ')}` : '';
-      this.log.info(`Device status: state=${status.state}, status=${status.status}, battery=${status.battery}%${accessoryStr}`);
-
-      // Cache the status for MQTT partial updates to merge with
+      const response = await this.sendCloudCommand(did, 'get_properties', props, signal);
+      if (signal.aborted) return null;
+      const status = mergeStatus(did, response, 'poll', this.cachedStatus.get(did));
+      if (!status) return null;
       this.cachedStatus.set(did, status);
-
+      this.log.info(`Device status: state=${status.state}, status=${status.status}, battery=${status.battery}%`);
       return status;
     } catch (error) {
-      this.log.error(`Failed to get device properties: ${error}`);
+      if (!signal.aborted) this.log.error(`Failed to get device properties: ${error}`);
       return null;
+    } finally {
+      if (this.activePolls.get(did) === poll) this.activePolls.delete(did);
     }
   }
 
@@ -540,9 +503,11 @@ export class MovaCloudProtocol {
     // Try common map paths (map 1 is usually the current/primary map)
     const mapPaths = [`ali_dreame/${ownerId}/${did}/1`, `ali_dreame/${ownerId}/${did}/0`, `ali_dreame/${ownerId}/${did}/2`];
 
+    const signal = this.requestSignal();
     for (const path of mapPaths) {
+      if (signal.aborted) return false;
       this.log.info(`Proactively trying to fetch map from: ${path}`);
-      await this.fetchMapFromCloudStorage(did, path);
+      await this.fetchMapFromCloudStorage(did, path, undefined, signal);
 
       // Check if we got rooms
       const rooms = this.cachedRooms.get(did);
@@ -592,8 +557,9 @@ export class MovaCloudProtocol {
    * @param did
    * @param objectPath
    * @param receivedAt - MQTT notification time. Omitted during initial room discovery.
+   * @param signal - Deadline shared by all lookup and download fallbacks.
    */
-  private async fetchMapFromCloudStorage(did: string, objectPath: string, receivedAt?: number): Promise<void> {
+  private async fetchMapFromCloudStorage(did: string, objectPath: string, receivedAt?: number, signal = this.requestSignal()): Promise<void> {
     try {
       this.log.info(`Fetching map data from cloud storage: ${objectPath}`);
 
@@ -607,10 +573,16 @@ export class MovaCloudProtocol {
       }
 
       for (const key of mapKeys) {
-        const response = await this.apiCall<DeviceDataResponse>(MOVA_GET_DEVICE_DATA_ENDPOINT, 'POST', {
-          did,
-          model: [key],
-        });
+        const response = await this.apiCall<DeviceDataResponse>(
+          MOVA_GET_DEVICE_DATA_ENDPOINT,
+          'read',
+          {
+            did,
+            model: [key],
+          },
+          signal,
+        );
+        if (signal.aborted) return;
 
         if (response?.code === 0 && response.data) {
           const values = typeof response.data === 'string' ? [response.data] : Object.values(response.data);
@@ -636,23 +608,31 @@ export class MovaCloudProtocol {
       // Helper to download and parse map from URL
       const tryDownloadMap = async (url: string, source: string): Promise<boolean> => {
         try {
-          const mapResponse = await fetch(url);
-          if (mapResponse.ok) {
-            // Read the same response once for text, base64 and binary formats.
-            const data = Buffer.from(await mapResponse.arrayBuffer());
-            return this.acceptMap(did, data, source, receivedAt);
+          if (signal.aborted) return false;
+          const mapResponse = await fetch(url, { signal });
+          if (!mapResponse.ok) {
+            await mapResponse.body?.cancel();
+            return false;
           }
+          // Read the same response once for text, base64 and binary formats.
+          const data = Buffer.from(await mapResponse.arrayBuffer());
+          return !signal.aborted && this.acceptMap(did, data, source, receivedAt);
         } catch {
-          // Failed to download map
+          return false;
         }
-        return false;
       };
 
-      const ossResponse = await this.apiCall<FileUrlResponse>(MOVA_OSS_DOWNLOAD_ENDPOINT, 'POST', {
-        did,
-        filename: objectPath,
-        model: deviceModel,
-      });
+      const ossResponse = await this.apiCall<FileUrlResponse>(
+        MOVA_OSS_DOWNLOAD_ENDPOINT,
+        'read',
+        {
+          did,
+          filename: objectPath,
+          model: deviceModel,
+        },
+        signal,
+      );
+      if (signal.aborted) return;
 
       if (ossResponse?.code === 0 && ossResponse.data) {
         // Handle both string URL and object with URLs
@@ -668,11 +648,17 @@ export class MovaCloudProtocol {
       }
 
       // Try regular getDownloadUrl as fallback
-      const fileResponse = await this.apiCall<FileUrlResponse>(MOVA_DOWNLOAD_ENDPOINT, 'POST', {
-        did,
-        filename: objectPath,
-        model: deviceModel,
-      });
+      const fileResponse = await this.apiCall<FileUrlResponse>(
+        MOVA_DOWNLOAD_ENDPOINT,
+        'read',
+        {
+          did,
+          filename: objectPath,
+          model: deviceModel,
+        },
+        signal,
+      );
+      if (signal.aborted) return;
 
       if (fileResponse?.code === 0 && fileResponse.data) {
         // Handle both string URL and object with URLs
@@ -980,33 +966,12 @@ export class MovaCloudProtocol {
 
   /** Merge partial MQTT updates without fetching the entire status on every suction report. */
   private parseStatusFromMqtt(did: string, params: unknown[]): DeviceStatus | null {
-    const props = params as MiotProperty[];
-    const getValue = ({ siid, piid }: MiotProperty): number | undefined => {
-      const value = props.find((prop) => prop.siid === siid && prop.piid === piid)?.value;
-      return typeof value === 'number' ? value : undefined;
-    };
-
-    const cached = this.cachedStatus.get(did);
-    const state = getValue(MIOT_PROPERTIES.operatingMode);
-    const status = getValue(MIOT_PROPERTIES.deviceStatus);
-    const partial = state === undefined && status === undefined;
-    if (partial && !cached) return null;
-
-    const newStatus: DeviceStatus = {
-      ...cached,
-      state: state ?? cached?.state ?? MovaState.Unknown,
-      status: status ?? cached?.status ?? MovaStatus.Unknown,
-      battery: getValue(MIOT_PROPERTIES.batteryLevel) ?? cached?.battery ?? 0,
-      fanSpeed: getValue(MIOT_PROPERTIES.suctionLevel) ?? cached?.fanSpeed ?? MovaFanSpeed.Standard,
-      waterFlow: getValue(MIOT_PROPERTIES.waterFlow) ?? cached?.waterFlow ?? MovaWaterFlow.Medium,
-      cleaningMode: getValue(MIOT_PROPERTIES.cleaningMode) ?? cached?.cleaningMode,
-      errorCode: getValue(MIOT_PROPERTIES.deviceFault) ?? cached?.errorCode ?? MovaErrorCode.None,
-    };
-    // Map messages and repeated partial reports shouldn't replay stale state to Matter.
-    if (partial && cached && (Object.keys(newStatus) as (keyof DeviceStatus)[]).every((key) => newStatus[key] === cached[key])) return null;
-
-    this.cachedStatus.set(did, newStatus);
-    return newStatus;
+    const status = mergeStatus(did, params, 'mqtt', this.cachedStatus.get(did));
+    if (status) {
+      this.activePolls.get(did)?.abort();
+      this.cachedStatus.set(did, status);
+    }
+    return status;
   }
 
   /**
@@ -1021,7 +986,14 @@ export class MovaCloudProtocol {
   async sendCommand(did: string, method: string, params: unknown[] = []): Promise<unknown> {
     // Always use cloud API - Mova MQTT broker is receive-only for clients
     // Commands must go through the cloud API which relays to the device
-    return this.sendCloudCommand(did, method, params);
+    if (method === 'get_properties') return this.sendCloudCommand(did, method, params);
+    this.activePolls.get(did)?.abort();
+    try {
+      return await this.sendCloudCommand(did, method, params);
+    } finally {
+      // The Matter transaction queues a fresh read even if the outcome is uncertain.
+      this.activePolls.get(did)?.abort();
+    }
   }
 
   /**
@@ -1031,8 +1003,9 @@ export class MovaCloudProtocol {
    * @param did
    * @param method
    * @param params
+   * @param signal - A poll can be cancelled by more recent telemetry.
    */
-  private async sendCloudCommand(did: string, method: string, params: unknown[]): Promise<unknown> {
+  private async sendCloudCommand(did: string, method: string, params: unknown[], signal = this.requestSignal()): Promise<unknown> {
     interface ActionResponse {
       code: number;
       data?: unknown;
@@ -1074,11 +1047,16 @@ export class MovaCloudProtocol {
     };
 
     this.log.info(`Sending cloud command: ${method}`);
-    this.log.debug(`Request body: ${JSON.stringify(requestBody)}`);
 
-    const response = await this.apiCall<ActionResponse>(getMovaSendCommandEndpoint(this.deviceBindDomains.get(did)), 'POST', requestBody);
+    const response = await this.apiCall<ActionResponse>(
+      getMovaSendCommandEndpoint(this.deviceBindDomains.get(did)),
+      method === 'get_properties' ? 'read' : 'write',
+      requestBody,
+      signal,
+    );
 
-    this.log.info(`Cloud command ${method} response: code=${response?.code}, msg=${response?.msg}, data=${JSON.stringify(response?.data)}`);
+    signal.throwIfAborted();
+    this.log.debug(`Cloud command ${method} response: code=${response?.code}`);
 
     if (!response) {
       throw new Error(`Cloud command ${method} returned no response`);
@@ -1089,6 +1067,7 @@ export class MovaCloudProtocol {
       throw new Error(message);
     }
 
+    checkDeviceReply(response.data, did, id, method, params);
     return response.data;
   }
 
@@ -1119,8 +1098,14 @@ export class MovaCloudProtocol {
     maxAttempts: number = 5,
     pollIntervalMs: number = 2000,
   ): Promise<boolean> {
+    const signal = this.shutdown.signal;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      try {
+        await delay(pollIntervalMs, undefined, { signal });
+      } catch (error) {
+        if (signal.aborted) return false;
+        throw error;
+      }
 
       const status = await this.getDeviceProperties(did);
       if (!status) {
@@ -1357,6 +1342,8 @@ export class MovaCloudProtocol {
    * Disconnect from all devices and cleanup.
    */
   async disconnect(): Promise<void> {
+    this.shutdown.abort();
+    this.activePolls.clear();
     for (const [did, client] of this.mqttClients) {
       this.log.info(`Disconnecting from ${did}`);
       client.end();

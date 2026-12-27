@@ -66,7 +66,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
   private mqttConnected = new Set<string>();
   private pendingCommandRefresh = new Set<string>();
   private refreshInterval: number;
-  private lastDeviceState: Map<string, MovaState> = new Map(); // Track state for adaptive polling
+  private lastDeviceStatus = new Map<string, DeviceStatus>();
   private pollingStopped = false;
 
   constructor(matterbridge: PlatformMatterbridge, log: AnsiLogger, config: PlatformConfig) {
@@ -193,7 +193,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     this.devicePollingTimers.clear();
     this.mqttConnected.clear();
     this.pendingCommandRefresh.clear();
-    this.lastDeviceState.clear();
+    this.lastDeviceStatus.clear();
 
     // Disconnect from cloud
     await this.cloud.disconnect();
@@ -296,7 +296,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
 
         if (device) {
           this.devices.set(cloudDevice.did, device);
-          if (status) this.lastDeviceState.set(cloudDevice.did, status.state);
+          if (status) this.lastDeviceStatus.set(cloudDevice.did, status);
           this.cloudDevices.set(cloudDevice.did, cloudDevice); // Store original cloud device data
         }
       } catch (error) {
@@ -333,7 +333,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
 
   private pollInterval(did: string): number {
     if (this.mqttConnected.has(did)) return POLLING_INTERVALS.mqtt;
-    if (ACTIVE_STATES.has(this.lastDeviceState.get(did) ?? MovaState.Unknown)) return POLLING_INTERVALS.active;
+    if (ACTIVE_STATES.has(this.lastDeviceStatus.get(did)?.state ?? MovaState.Unknown)) return POLLING_INTERVALS.active;
     return Math.max(this.refreshInterval, POLLING_INTERVALS.idle);
   }
 
@@ -357,18 +357,22 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
       this.devicePollingTimers.set(did, null);
       this.pendingCommandRefresh.delete(did);
 
+      // Each accepted report is a new snapshot, even for an unchanged operating
+      // mode. A superseded poll must not publish or reset the live polling state.
+      const before = this.lastDeviceStatus.get(did);
+      const superseded = () => this.pollingStopped || this.pendingCommandRefresh.has(did) || this.lastDeviceStatus.get(did) !== before;
       try {
         const status = await this.cloud.getDeviceProperties(did);
-        if (this.pollingStopped || this.pendingCommandRefresh.has(did)) return;
+        if (superseded()) return;
         if (status) {
           this.handleDeviceStatus(did, status);
         } else {
-          this.lastDeviceState.delete(did);
+          this.lastDeviceStatus.delete(did);
         }
       } catch (error) {
-        if (this.pollingStopped) return;
+        if (superseded()) return;
         this.log.error(`Failed to get status for ${did}: ${error}`);
-        this.lastDeviceState.delete(did);
+        this.lastDeviceStatus.delete(did);
       } finally {
         this.devicePollingTimers.delete(did);
         this.scheduleDevicePoll(did);
@@ -393,7 +397,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     }
 
     const previousInterval = this.pollInterval(did);
-    this.lastDeviceState.set(did, status.state);
+    this.lastDeviceStatus.set(did, status);
     const nextInterval = this.pollInterval(did);
     if (previousInterval !== nextInterval) {
       this.log.info(`Device ${did} state changed: polling interval now ${nextInterval}s (${ACTIVE_STATES.has(status.state) ? 'active' : 'idle'})`);
