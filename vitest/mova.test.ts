@@ -478,6 +478,23 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(endpoint.lastAttribute('RvcRunMode', 'currentMode')).toBe(2);
   });
 
+  it('clears stale charging at start and prioritizes BackHome through the S70 return trip', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    await endpoint.execute('changeToMode', { request: { newMode: 2 } });
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(3);
+    registered.updateStatus(status({ state: MovaState.Charging, status: MovaStatus.SegmentCleaning, battery: 0 }));
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(3);
+    expect(endpoint.lastAttribute('PowerSource', 'batPercentRemaining')).toBe(174);
+    for (const state of [1, 5]) {
+      registered.updateStatus(status({ state, status: MovaStatus.BackHome }));
+      expect(endpoint.lastAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.SeekingCharger);
+      expect(endpoint.lastAttribute('RvcRunMode', 'currentMode')).toBe(1);
+      expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(3);
+    }
+    registered.updateStatus(status({ state: MovaState.Charging }));
+    expect(endpoint.lastAttribute('PowerSource', 'batChargeState')).toBe(1);
+  });
+
   it('keeps run mode cleaning when MOVA reports a generic cleaning status with a stale paused state', async () => {
     const { registered, endpoint } = await createRegisteredVacuum();
 

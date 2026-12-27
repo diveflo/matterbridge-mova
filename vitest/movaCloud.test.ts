@@ -405,6 +405,32 @@ describe('MOVA cloud map parsing', () => {
     expect(parseRoomsFromMapData({ seg_inf: { invalid: null } })).toEqual([]);
   });
 
+  it('logs only changed room samples at info level while forwarding every update', async () => {
+    const log = createLog();
+    const cloud = new MovaCloudProtocol(log as never);
+    const callback = vi.fn();
+    cloud.onRoomUpdate('vacuum-1', callback);
+    const send = (did: string, id: number) =>
+      (cloud as any).handleMqttMessage(
+        did,
+        '',
+        JSON.stringify({
+          params: [{ siid: 6, piid: 1, value: { combinecleanedarea: [[id]] } }],
+        }),
+      );
+    send('vacuum-1', 2);
+    send('vacuum-1', 2);
+    send('vacuum-2', 2);
+    send('vacuum-1', 3);
+    expect(log.info).toHaveBeenCalledTimes(3);
+    expect(log.debug).toHaveBeenCalledWith(expect.stringContaining('completed=[2]'));
+    expect(callback).toHaveBeenCalledTimes(3);
+    await cloud.disconnect();
+    send('vacuum-1', 3);
+    expect(log.info).toHaveBeenCalledTimes(4);
+    expect(callback).toHaveBeenCalledTimes(3);
+  });
+
   it('stores rooms found during proactive map fetch and calls room update callbacks', async () => {
     const cloud = createCloud();
     const rooms = [{ id: 11, name: 'Kitchen', roomType: 4 }];

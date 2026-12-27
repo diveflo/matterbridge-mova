@@ -143,6 +143,10 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
         this.handleDeviceStatus(did, status);
       });
 
+      this.cloud.onRoomCleaningResult(did, (result) => {
+        if (!this.pollingStopped) device.updateRoomCleaningResult(result);
+      });
+
       // Register room update callback (for when rooms are received via MQTT)
       this.cloud.onRoomUpdate(did, (rooms, tracking) => {
         if (this.pollingStopped) return;

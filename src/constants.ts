@@ -309,7 +309,7 @@ const highConfidenceCleaningStates = new Set([MovaState.Cleaning, MovaState.Mopp
 
 /**
  * Map Mova state/status to Matter RVC operational state.
- * Prioritizes paused status, definitive dock statuses, then checks for active operations.
+ * The S70 reports state 5 throughout the return trip, even with BackHome confirmed.
  */
 export function getOperationalStateFromMova(state: MovaState, status: MovaStatus): number {
   const stateMapping = movaStateToOperationalState[state];
@@ -319,6 +319,7 @@ export function getOperationalStateFromMova(state: MovaState, status: MovaStatus
   if (status === MovaStatus.Paused) {
     return RvcOperationalStateId.Paused;
   }
+  if (status === MovaStatus.BackHome) return RvcOperationalStateId.SeekingCharger;
 
   if (highConfidenceCleaningStates.has(state)) {
     return RvcOperationalStateId.Running;

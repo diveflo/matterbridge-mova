@@ -21,9 +21,11 @@ Select one room in Apple Home and start cleaning. The plugin marks the room as o
 
 An empty selection means unrestricted cleaning. For multi-room and whole-home jobs, the plugin reads the robot's position from live map updates and looks up the room on the saved map. It uses MOVA's completed and pending room lists when available. Moving through a doorway alone does not mark the previous room complete.
 
-Tracking uses the existing MQTT messages and map downloads. If those messages arrive minutes apart, Apple Home can lag behind the robot. Some models may omit position or task data. The plugin leaves unknown rooms pending and never assumes that cleaning follows selection order.
+The S70 Roller can leave the last room pending on the map even after a successful cleanup. During the return trip, the plugin clears the active room and keeps the progress list. It listens for the room cleaning result (MQTT event `4.1`), which arrived about two seconds after charging started in our tests. A successful result completes the last active room only if it is the sole remaining eligible room. Blocked rooms are skipped. Interruptions, manual stops and failures keep completed rooms and mark unfinished rooms skipped.
 
-To check a two-room run, restart Matterbridge and look for `Room tracking enabled for live MOVA maps`. Filter the log for `Room tracking`. For example, `current=2, completed=[3], pending=[2]` means room 3 is finished and the robot is in room 2. A `null` list means the update supplied no list. An empty list means the robot supplied a list with no room IDs. The diagnostic lines omit coordinates and map images.
+The plugin matches the result by device and start time for up to ten minutes after the return begins. Starting a new job invalidates the previous one. If a matching result never arrives, unconfirmed rooms stay pending. Tracking uses existing MQTT messages and map downloads without additional cloud requests. Some models may omit position or task data, and delayed updates can cause Apple Home to lag behind the robot.
+
+To check a two-room run, filter the log for `Room tracking` and `Room cleaning result`. For example, `current=2, completed=[3], pending=[2]` means room 3 is finished and the robot is in room 2. A `null` list means the update supplied no list. An empty list means the robot supplied a list with no room IDs. Repeated identical map updates appear only at debug level. The diagnostic lines omit coordinates and map images.
 
 ## Known Limitations
 

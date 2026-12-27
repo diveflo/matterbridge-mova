@@ -156,6 +156,7 @@ export function movaToRvcCleanMode(cleaningMode: MovaCleaningMode, fanSpeed: Mov
 }
 
 export function getRunModeFromMova(state: MovaState, status: MovaStatus): number {
+  if (status === MovaStatus.BackHome) return RvcRunModeValue.Idle;
   if (highConfidenceCleaningStates.has(state)) return RvcRunModeValue.Cleaning;
   if (definitiveDockedStatuses.has(status)) return RvcRunModeValue.Idle;
   if (activeCleaningStates.has(state) || activeCleaningStatuses.has(status)) return RvcRunModeValue.Cleaning;

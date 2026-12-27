@@ -90,6 +90,13 @@ export interface RoomTracking {
   pending?: number[];
 }
 
+/** Result of a segment clean (MQTT event 4.1). Timestamps use epoch milliseconds. */
+export interface RoomCleaningResult {
+  startedAt: number;
+  outcome: 0 | 1 | 2 | 3; // Interrupted, completed, manually ended, failed.
+  blocked: number[];
+}
+
 // Device state enums (siid=2 piid=1 operatingMode)
 export enum MovaState {
   Unknown = -1,

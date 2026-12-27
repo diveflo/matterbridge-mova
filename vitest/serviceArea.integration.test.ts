@@ -50,6 +50,7 @@ it('accepts real Matter selections and publishes per-room progress on an isolate
     expect(read().selectedAreas).toEqual([]);
     await select([11]);
     await rvc.act((agent) => agent.get(MatterbridgeRvcRunModeServer).changeToMode({ newMode: 2 }));
+    const startedAt = Date.now();
     expect(cloud.cleanRooms).toHaveBeenCalledWith('vacuum-1', [11], 1, expect.any(Number), expect.any(Number));
     registered.updateStatus(cleaning);
     await vi.waitFor(() => expect(read()).toMatchObject({ currentArea: 11, progress: [{ areaId: 11, status: 1 }] }));
@@ -59,6 +60,8 @@ it('accepts real Matter selections and publishes per-room progress on an isolate
     registered.updateStatus({ ...cleaning, currentArea: 11 });
     await vi.waitFor(() => expect(read()).toMatchObject({ currentArea: 11, progress: [{ areaId: 11, status: 1 }] }));
     registered.updateStatus({ ...cleaning, state: MovaState.Charging, status: MovaStatus.Charging });
+    await vi.waitFor(() => expect(read()).toMatchObject({ currentArea: null, progress: [{ areaId: 11, status: 0 }] }));
+    registered.updateRoomCleaningResult({ startedAt: Math.floor(startedAt / 1000) * 1000, outcome: 1, blocked: [] });
     await vi.waitFor(() => expect(read()).toMatchObject({ currentArea: null, progress: [{ areaId: 11, status: 3 }] }));
     await select([11, 12]);
     await rvc.act((agent) => agent.get(MatterbridgeRvcRunModeServer).changeToMode({ newMode: 2 }));
