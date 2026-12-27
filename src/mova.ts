@@ -5,8 +5,10 @@
  * @license Apache-2.0
  */
 
-import { RoboticVacuumCleaner } from 'matterbridge/devices';
-import { MatterbridgeServiceAreaServer } from 'matterbridge/behaviors';
+import type { Agent } from 'matterbridge/matter';
+import { ModeBase, OperationalState, PowerSource } from 'matterbridge/matter/clusters';
+import { RoboticVacuumCleaner, MatterbridgeRvcCleanModeServer, MatterbridgeRvcRunModeServer, MatterbridgeRvcOperationalStateServer } from 'matterbridge/devices';
+import { MatterbridgePowerSourceServer, MatterbridgeServiceAreaServer } from 'matterbridge/behaviors';
 
 import { RoomProgress, serviceAreas, type AreaReport } from './serviceArea.js';
 import type { MovaPlatform } from './platform.js';
@@ -16,8 +18,8 @@ import { MovaStatus, MovaCleaningMode } from './types.js';
 import { getOperationalStateFromMova, getOperationalErrorFromMova } from './constants.js';
 import {
   BatChargeState,
-  RvcOperationalStateValue,
-  RvcRunModeValue,
+  RvcOperationalStateValue as Operational,
+  RvcRunModeValue as RunMode,
   RVC_OPERATIONAL_STATES,
   RVC_RUN_MODES,
   RVC_SUPPORTED_CLEAN_MODES,
@@ -42,26 +44,26 @@ export interface MovaVacuumDevice {
   updateRooms: (rooms: RoomInfo[], tracking?: RoomTracking) => void;
 }
 
-type MatterCommandData = Record<string, unknown>;
+const Battery = MatterbridgePowerSourceServer.with(PowerSource.Feature.Battery, PowerSource.Feature.Rechargeable);
+const ModeStatus = ModeBase.ModeChangeStatus;
+// Keep Home outside MOVA's real segment ID range.
+const HOME_AREA = 0xfffffffe;
 
-function asCommandData(value: unknown): MatterCommandData | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as MatterCommandData) : undefined;
+// Serialize incoming reports and commands on the same cluster state. Acquiring
+// the resources together makes a concurrent Start check the first one's result.
+async function lockVacuum(agent: Agent) {
+  const runMode = agent.get(MatterbridgeRvcRunModeServer);
+  const operational = agent.get(MatterbridgeRvcOperationalStateServer);
+  const clean = agent.get(MatterbridgeRvcCleanModeServer);
+  const battery = agent.get(Battery);
+  const tx = agent.context.transaction;
+  await tx.addResources(runMode, operational, clean, battery);
+  await tx.begin();
+  return { runMode, operational, clean, battery, tx };
 }
 
-function commandField(data: unknown, field: string): unknown {
-  const command = asCommandData(data);
-  const request = asCommandData(command?.request);
-  return request?.[field] ?? command?.[field];
-}
-
-function commandCluster(data: unknown): string | undefined {
-  const cluster = asCommandData(data)?.cluster;
-  return typeof cluster === 'string' ? cluster : undefined;
-}
-
-function commandMode(data: unknown): number | undefined {
-  const mode = commandField(data, 'newMode');
-  return typeof mode === 'number' && Number.isSafeInteger(mode) ? mode : undefined;
+function operationFailed(errorStateId = OperationalState.ErrorState.UnableToCompleteOperation): OperationalState.OperationalCommandResponse {
+  return { commandResponseState: { errorStateId } };
 }
 
 /**
@@ -89,14 +91,14 @@ export async function discoverAndRegisterDevices(
 
   log.info(`Creating Matter RVC device for ${device.name} (${device.model})`);
 
-  const supportedAreas = serviceAreas(rooms.length ? rooms : [{ id: 1, name: 'Home' }]);
+  const supportedAreas = serviceAreas(rooms.length ? rooms : [{ id: HOME_AREA, name: 'Home' }]);
   const roomProgress = new RoomProgress(supportedAreas.map((area) => area.areaId));
 
   // Determine initial operational state
-  const initialOperationalState = initialStatus ? getOperationalStateFromMova(initialStatus.state, initialStatus.status) : RvcOperationalStateValue.Docked;
+  const initialOperationalState = initialStatus ? getOperationalStateFromMova(initialStatus.state, initialStatus.status) : Operational.Docked;
 
   // Determine initial run mode from status (must match logic in updateStatus)
-  const initialRunMode = initialStatus ? getRunModeFromMova(initialStatus.state, initialStatus.status) : RvcRunModeValue.Idle;
+  const initialRunMode = initialStatus ? getRunModeFromMova(initialStatus.state, initialStatus.status) : RunMode.Idle;
 
   const rvc = new RoboticVacuumCleaner(device.name, device.did, {
     mode: 'server',
@@ -116,16 +118,13 @@ export async function discoverAndRegisterDevices(
   // Set additional identifiers
   rvc.uniqueId = device.did;
 
-  // State tracking for updates
-  let trackedRunMode = initialRunMode;
-  let trackedCleanMode = initialCleanMode;
-  let trackedOperationalState = initialOperationalState;
-  let trackedError: number | null | undefined = undefined; // undefined = not yet set
-  let latestStatus: DeviceStatus | undefined;
+  // Matterbridge invokes addCommandHandler before it validates requests. Override the
+  // command methods instead, and let the base servers commit only accepted actions.
+  let pendingCleanMode: number | undefined;
+  let invalidSelection = false;
+  let latestStatus: { status: DeviceStatus; run: number; op: number; error: number | null } | undefined;
   let latestMap: RoomTracking | undefined;
 
-  // Matterbridge validates SelectAreas and commits the selection in its own transaction.
-  // Read the accepted value instead of writing to the cluster from the command handler.
   function selection(): number[] {
     return [...rvc.stateOf(MatterbridgeServiceAreaServer).selectedAreas];
   }
@@ -136,258 +135,160 @@ export async function discoverAndRegisterDevices(
     rvc.setStateOf(MatterbridgeServiceAreaServer, report).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
   }
 
-  async function runOptimisticCloudCommand(description: string, command: () => Promise<boolean>, rollback: () => void, onSuccess: () => AreaReport | undefined): Promise<void> {
+  async function send(description: string, command: () => Promise<boolean>): Promise<boolean> {
     try {
-      const success = await command();
-      if (success) {
-        publishAreas(onSuccess());
-        platform.refreshAfterCommand(device.did);
-        return;
-      }
-      log.warn(`${description} failed; reverting optimistic Matter state`);
+      if (await command()) return true;
+      log.warn(`${description} failed for ${device.name}`);
     } catch (error) {
-      log.error(`${description} failed: ${error}`);
+      log.error(`${description} failed for ${device.name}: ${error}`);
     }
-
-    try {
-      rollback();
-    } catch (error) {
-      log.error(`${description} rollback failed: ${error}`);
-    }
+    return false;
   }
 
-  // ============================================================================
-  // Command Handlers
-  // ============================================================================
-
-  // Identify command (locate vacuum)
   rvc.addCommandHandler('identify', async () => {
-    log.info(`Identify command for ${device.name}`);
     if (await cloud.locate(device.did)) platform.refreshAfterCommand(device.did);
   });
 
-  // changeToMode command handler - shared by RvcRunMode and RvcCleanMode clusters
-  // Matterbridge passes the cluster name (e.g., "rvcRunMode", "rvcCleanMode") to distinguish
-  rvc.addCommandHandler('changeToMode', async (data: unknown) => {
-    const newMode = commandMode(data);
-    const clusterName = commandCluster(data);
-
-    log.debug(`changeToMode: cluster=${clusterName}, newMode=${newMode}`);
-
-    if (newMode === undefined) {
-      log.warn(`changeToMode: newMode is undefined, cannot process command`);
-      return;
+  class CleanModeServer extends MatterbridgeRvcCleanModeServer {
+    override async changeToMode(request: ModeBase.ChangeToModeRequest) {
+      const { runMode } = await lockVacuum(this.agent);
+      const result = await super.changeToMode(request);
+      if (result.status === ModeStatus.Success && runMode.state.currentMode === RunMode.Idle) {
+        pendingCleanMode = request.newMode;
+      }
+      return result;
     }
+  }
 
-    // Matterbridge passes cluster name as string: "rvcRunMode" or "rvcCleanMode"
-    const isRunMode = clusterName === 'rvcRunMode' || clusterName === undefined;
-    const isCleanMode = clusterName === 'rvcCleanMode';
-
-    if (isRunMode) {
-      // RvcRunMode: Change running mode (Idle=1, Cleaning=2, Mapping=3)
-      log.info(`RvcRunMode.changeToMode for ${device.name}: mode=${newMode}`);
-
-      if (newMode === RvcRunModeValue.Idle) {
-        // Idle - Stop cleaning
-        const previousRunMode = trackedRunMode;
-        const previousOperationalState = trackedOperationalState;
-
-        trackedRunMode = RvcRunModeValue.Idle;
-        trackedOperationalState = RvcOperationalStateValue.Docked;
-
-        await runOptimisticCloudCommand(
-          `Stop cleaning for ${device.name}`,
-          () => cloud.stopCleaning(device.did),
-          () => {
-            trackedRunMode = previousRunMode;
-            rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-            trackedOperationalState = previousOperationalState;
-            rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-          },
-          () => roomProgress.finish(true),
-        );
-      } else if (newMode === RvcRunModeValue.Cleaning) {
-        // Cleaning - Start cleaning
-        const movaCleanMode = rvcToMovaCleanMode(trackedCleanMode, vacuumAndMopMode) ?? MovaCleaningMode.SweepingAndMopping;
-        const movaFanSpeed = rvcToMovaFanSpeed(trackedCleanMode, suctionLevel);
-        const beforeStart = latestStatus;
-        const beforeMap = latestMap;
-        const startedAt = Date.now();
-        const targetAreas = selection();
-        const cleanWholeHome = !targetAreas.length || targetAreas.length === rvc.stateOf(MatterbridgeServiceAreaServer).supportedAreas.length;
-        const previousRunMode = trackedRunMode;
-        const previousOperationalState = trackedOperationalState;
-        log.info(`Starting ${cleanWholeHome ? 'cleaning' : `rooms ${targetAreas.join(', ')}`} with mode=${trackedCleanMode}, suction=${movaFanSpeed}`);
-
-        trackedRunMode = RvcRunModeValue.Cleaning;
-        trackedOperationalState = RvcOperationalStateValue.Running;
-
-        await runOptimisticCloudCommand(
-          `Start cleaning for ${device.name}`,
-          () => (!cleanWholeHome ? cloud.cleanRooms(device.did, targetAreas, 1, movaCleanMode, movaFanSpeed) : cloud.startCleaning(device.did, movaCleanMode, movaFanSpeed)),
-          () => {
-            trackedRunMode = previousRunMode;
-            rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-            trackedOperationalState = previousOperationalState;
-            rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-          },
-          () => {
-            if (trackedOperationalState === RvcOperationalStateValue.Running) rvc.setAttribute('PowerSource', 'batChargeState', BatChargeState.IsNotCharging, log);
-            const pending = roomProgress.start(targetAreas, startedAt);
-            if (latestMap && latestMap !== beforeMap) roomProgress.observeMap(latestMap);
-            // MQTT can confirm cleaning before the cloud acknowledges the start command.
-            if (latestStatus && latestStatus !== beforeStart) {
-              return roomProgress.update(latestStatus, trackedRunMode, trackedOperationalState, trackedError != null, targetAreas) ?? pending;
-            }
-            return pending;
-          },
-        );
-      } else if (newMode === RvcRunModeValue.Mapping) {
-        // Mapping - Not directly controllable via MIOT
-        // Fast mapping must be initiated from the Mova app
-        log.warn(`Mapping mode (${RvcRunModeValue.Mapping}) cannot be started via Matter - use the Mova app to initiate mapping`);
-      }
-    } else if (isCleanMode) {
-      // RvcCleanMode: Change cleaning mode (vacuum/mop selection)
-      log.info(`RvcCleanMode.changeToMode for ${device.name}: mode=${newMode}`);
-
-      if (rvcToMovaCleanMode(newMode, vacuumAndMopMode) === undefined) {
-        log.warn(`Unsupported clean mode ${newMode}`);
-        return;
+  class RunModeServer extends MatterbridgeRvcRunModeServer {
+    override async changeToMode(request: ModeBase.ChangeToModeRequest): Promise<ModeBase.ChangeToModeResponse> {
+      const { newMode } = request;
+      if (newMode !== RunMode.Cleaning && newMode !== RunMode.Idle) {
+        return { status: ModeStatus.UnsupportedMode, statusText: 'Only Idle and Cleaning can be requested' };
       }
 
-      // Reject mode changes while actively cleaning - Mova vacuums can't change mode mid-operation
-      if (trackedOperationalState === RvcOperationalStateValue.Running) {
-        log.warn(`Cannot change clean mode while actively cleaning - pause or stop first`);
-        return; // Reject the mode change
+      const { operational, clean, battery, tx } = await lockVacuum(this.agent);
+      if (this.state.currentMode === newMode) return { status: ModeStatus.Success, statusText: 'Already in requested mode' };
+      if (newMode === RunMode.Idle) {
+        tx.onFinalize(refresh);
+        if (!(await send('Stop', () => cloud.stopCleaning(device.did)))) return { status: ModeStatus.GenericFailure, statusText: 'MOVA command failed' };
+        const result = await super.changeToMode(request);
+        publishAreas(roomProgress.finish(true));
+        return result;
       }
 
-      // Update the tracked mode - will be applied when cleaning starts via cleanRooms()
-      trackedCleanMode = newMode;
+      if (this.state.currentMode !== RunMode.Idle || operational.state.operationalState === Operational.Error || invalidSelection) {
+        return { status: ModeStatus.InvalidInMode, statusText: invalidSelection ? 'Select rooms again or clear the selection' : 'Cannot start cleaning now' };
+      }
+
+      const targetAreas = selection();
+      const wholeHome = !targetAreas.length || targetAreas.length === rvc.stateOf(MatterbridgeServiceAreaServer).supportedAreas.length;
+      const mode = pendingCleanMode ?? clean.state.currentMode;
+      const movaMode = rvcToMovaCleanMode(mode, vacuumAndMopMode);
+      if (movaMode === undefined) return { status: ModeStatus.InvalidInMode, statusText: 'Unknown cleaning mode' };
+      const fan = rvcToMovaFanSpeed(mode, suctionLevel);
+      const beforeStart = latestStatus;
+      const beforeMap = latestMap;
+      const startedAt = Date.now();
+      tx.onFinalize(refresh);
+      const started = await send('Start', () => (wholeHome ? cloud.startCleaning(device.did, movaMode, fan) : cloud.cleanRooms(device.did, targetAreas, 1, movaMode, fan)));
+      if (!started) return { status: ModeStatus.GenericFailure, statusText: 'MOVA command failed' };
+
+      const result = await super.changeToMode(request);
+      pendingCleanMode = undefined;
+      const pending = roomProgress.start(targetAreas, startedAt);
+      if (latestMap && latestMap !== beforeMap) roomProgress.observeMap(latestMap);
+      // A live report can beat the cloud acknowledgement.
+      if (latestStatus && latestStatus !== beforeStart) {
+        const { status, run, op, error } = latestStatus;
+        publishAreas(roomProgress.update(status, run, op, error !== null, targetAreas) ?? pending);
+      } else {
+        publishAreas(pending);
+        battery.state.batChargeState = BatChargeState.IsNotCharging;
+      }
+      return result;
     }
-  });
+  }
 
-  // RvcOperationalState: Pause command
-  rvc.addCommandHandler('pause', async () => {
-    log.info(`Pause command for ${device.name}`);
-    const success = await cloud.pauseCleaning(device.did);
-    if (success) {
-      // Set run mode to Idle and operational state to Paused
-      trackedRunMode = RvcRunModeValue.Idle;
-      rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-      // Matterbridge owns the operational-state write during Pause and Resume.
-      trackedOperationalState = RvcOperationalStateValue.Paused;
+  function refresh(): void {
+    platform.refreshAfterCommand(device.did);
+  }
+
+  class OperationalServer extends MatterbridgeRvcOperationalStateServer {
+    override async pause() {
+      const { runMode, tx } = await lockVacuum(this.agent);
+      const op = this.state.operationalState;
+      if (op !== Operational.Running && op !== Operational.SeekingCharger) return super.pause();
+      tx.onFinalize(refresh);
+      if (!(await send('Pause', () => cloud.pauseCleaning(device.did)))) return operationFailed();
+      const response = await super.pause();
+      runMode.state.currentMode = RunMode.Idle;
       publishAreas(roomProgress.pause());
-      platform.refreshAfterCommand(device.did);
+      return response;
     }
-  });
 
-  // RvcOperationalState: Resume command
-  rvc.addCommandHandler('resume', async () => {
-    log.info(`Resume command for ${device.name}`);
-    const success = await cloud.resumeCleaning(device.did);
-    if (success) {
-      // Set run mode to Cleaning and operational state to Running
-      trackedRunMode = RvcRunModeValue.Cleaning;
-      rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-      trackedOperationalState = RvcOperationalStateValue.Running;
-      platform.refreshAfterCommand(device.did);
+    override async resume() {
+      const { runMode, operational, tx } = await lockVacuum(this.agent);
+      if (this.state.operationalState !== Operational.Paused) return super.resume();
+      tx.onFinalize(refresh);
+      if (!(await send('Resume', () => cloud.resumeCleaning(device.did)))) return operationFailed(OperationalState.ErrorState.UnableToStartOrResume);
+      const response = await super.resume();
+      runMode.state.currentMode = operational.state.operationalState === Operational.SeekingCharger ? RunMode.Idle : RunMode.Cleaning;
+      return response;
     }
-  });
 
-  // RvcOperationalState: GoHome command
-  // Acts as a stop operation: stops cleaning first, then sends vacuum home
-  rvc.addCommandHandler('goHome', async () => {
-    log.info(`GoHome command for ${device.name} - stopping cleaning and returning to dock`);
+    override async goHome() {
+      const { runMode, tx } = await lockVacuum(this.agent);
+      const op = this.state.operationalState;
+      if (op !== Operational.Running && op !== Operational.Paused && op !== Operational.Stopped) return super.goHome();
+      tx.onFinalize(refresh);
+      if (op !== Operational.Stopped) {
+        if (!(await send('Stop', () => cloud.stopCleaning(device.did)))) return operationFailed();
+        runMode.state.currentMode = RunMode.Idle;
+        this.state.operationalState = Operational.Stopped;
+        this.completeOperation();
+        publishAreas(roomProgress.finish(true));
+      }
+      if (!(await send('GoHome', () => cloud.goHome(device.did)))) return operationFailed();
+      return super.goHome();
+    }
+  }
 
-    const previousRunMode = trackedRunMode;
-    const previousOperationalState = trackedOperationalState;
+  rvc.behaviors.inject(RunModeServer);
+  rvc.behaviors.inject(CleanModeServer);
+  rvc.behaviors.inject(OperationalServer);
 
-    trackedRunMode = RvcRunModeValue.Idle;
-    trackedOperationalState = RvcOperationalStateValue.SeekingCharger;
-
-    await runOptimisticCloudCommand(
-      `Return to dock for ${device.name}`,
-      async () => {
-        // Stop cleaning first (this halts any active cleaning operation), then send to dock.
-        await cloud.stopCleaning(device.did);
-        return cloud.goHome(device.did);
-      },
-      () => {
-        trackedRunMode = previousRunMode;
-        rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-        trackedOperationalState = previousOperationalState;
-        rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-      },
-      () => roomProgress.finish(true),
-    );
-  });
-
-  // ============================================================================
-  // Status Update Handler
-  // ============================================================================
-
-  /**
-   *
-   * @param status
-   */
-  function updateStatus(status: DeviceStatus): void {
-    latestStatus = status;
-    const newOperationalState = getOperationalStateFromMova(status.state, status.status);
-    const newRunMode = getRunModeFromMova(status.state, status.status);
-    const newError = getOperationalErrorFromMova(status.errorCode);
-    const report = roomProgress.update(status, newRunMode, newOperationalState, newError !== null, selection());
+  async function updateStatus(status: DeviceStatus): Promise<void> {
+    const op = getOperationalStateFromMova(status.state, status.status);
+    const run = getRunModeFromMova(status.state, status.status);
+    const error = getOperationalErrorFromMova(status.errorCode);
+    latestStatus = { status, run, op, error };
+    const report = roomProgress.update(status, run, op, error !== null, selection());
     publishAreas(report);
     log.info(
-      `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status}, currentArea=${status.currentArea ?? 'null'} -> Matter operationalState=${operationalStateName(newOperationalState)}(${newOperationalState}), runMode=${runModeName(newRunMode)}(${newRunMode}), currentArea=${report?.currentArea ?? 'null'}`,
+      `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status} -> Matter operationalState=${operationalStateName(op)}(${op}), runMode=${runModeName(run)}(${run}), currentArea=${report?.currentArea ?? 'null'}`,
     );
 
-    if (newOperationalState !== trackedOperationalState) {
-      log.info(`Operational state: ${trackedOperationalState} -> ${newOperationalState} (state=${status.state}, status=${status.status})`);
-      trackedOperationalState = newOperationalState;
-      rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
-    }
+    // Publish a coherent snapshot. The endpoint also changes in command transactions,
+    // so comparing with a private copy of the previous report can suppress corrections.
+    try {
+      await rvc.act(async (agent) => {
+        const { runMode, operational, clean, battery } = await lockVacuum(agent);
+        runMode.state.currentMode = run;
+        operational.state.operationalState = error === null ? op : Operational.Error;
+        if (operational.state.operationalError.errorStateId !== (error ?? 0)) operational.state.operationalError = { errorStateId: error ?? 0 };
+        if (op === Operational.Running) pendingCleanMode = undefined;
+        if (pendingCleanMode === undefined && status.cleaningMode !== undefined) clean.state.currentMode = movaToRvcCleanMode(status.cleaningMode, status.fanSpeed);
 
-    if (newRunMode !== trackedRunMode) {
-      log.info(`Run mode: ${trackedRunMode} -> ${newRunMode} (state=${status.state}, status=${status.status})`);
-      trackedRunMode = newRunMode;
-      rvc.setAttribute('RvcRunMode', 'currentMode', trackedRunMode, log);
-    }
-
-    // Update error state (Matter requires operationalError to always be set)
-    if (newError !== trackedError) {
-      trackedError = newError;
-      // errorStateId 0 = NoError, always set this attribute
-      const errorStateId = trackedError ?? 0;
-      rvc.setAttribute('RvcOperationalState', 'operationalError', { errorStateId }, log);
-    }
-
-    // State 6 can linger after status 18 confirms a segment clean. Resolve
-    // charging consistently with Matter even when the update omits battery level.
-    const active = newOperationalState === RvcOperationalStateValue.Running || newOperationalState === RvcOperationalStateValue.SeekingCharger;
-    if (status.battery > 0 || active) {
-      try {
-        if (status.battery > 0) rvc.setAttribute('PowerSource', 'batPercentRemaining', status.battery * 2, log); // Matter uses 0-200
-        const charging =
-          newOperationalState === RvcOperationalStateValue.Charging || (newOperationalState === RvcOperationalStateValue.Docked && status.status === MovaStatus.ChargingComplete);
-        const full = status.battery >= 100 && (charging || newOperationalState === RvcOperationalStateValue.Docked);
-        const chargeState = full ? BatChargeState.IsAtFullCharge : charging ? BatChargeState.IsCharging : BatChargeState.IsNotCharging;
-        rvc.setAttribute('PowerSource', 'batChargeState', chargeState, log);
-        log.debug(`Battery: ${status.battery}%, state: ${status.state}, status: ${status.status}, chargeState: ${chargeState}`);
-      } catch {
-        // PowerSource may not be available
-      }
-    }
-
-    if (status.cleaningMode !== undefined) {
-      const newCleanMode = movaToRvcCleanMode(status.cleaningMode, status.fanSpeed);
-      if (newCleanMode !== trackedCleanMode) {
-        trackedCleanMode = newCleanMode;
-        rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
-      }
-    } else if (trackedCleanMode === undefined) {
-      trackedCleanMode = defaultRvcCleanMode(suctionLevel);
-      rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
+        if (status.battery > 0) battery.state.batPercentRemaining = status.battery * 2;
+        if (status.battery > 0 || op === Operational.Running || op === Operational.SeekingCharger) {
+          const charging = op === Operational.Charging || (op === Operational.Docked && status.status === MovaStatus.ChargingComplete);
+          const full = status.battery >= 100 && (charging || op === Operational.Docked);
+          battery.state.batChargeState = full ? BatChargeState.IsAtFullCharge : charging ? BatChargeState.IsCharging : BatChargeState.IsNotCharging;
+        }
+      });
+    } catch (error) {
+      log.error(`Failed to update vacuum status: ${error}`);
     }
   }
 
@@ -407,6 +308,7 @@ export async function discoverAndRegisterDevices(
     const supportedAreas = serviceAreas(newRooms);
     const ids = supportedAreas.map((area) => area.areaId);
     const previous = rvc.stateOf(MatterbridgeServiceAreaServer);
+    if (previous.selectedAreas.some((id) => !ids.includes(id))) invalidSelection = true;
     roomProgress.updateRooms(ids);
     const report = tracking && roomProgress.observeMap(tracking);
     // Avoid replaying an old position or progress list over a pending status
@@ -428,28 +330,19 @@ export async function discoverAndRegisterDevices(
 
   try {
     await platform.registerDevice(rvc);
+    // This event fires for successful SelectAreas only, including an explicit clear.
+    rvc.subscribeCommand(MatterbridgeServiceAreaServer, 'selectAreas', () => {
+      invalidSelection = false;
+    });
     log.info(`Registered ${device.name} as Matter RVC device with full cluster support`);
 
-    // Force-set operational state and run mode to override any persisted values from previous sessions
-    // This is critical because matterbridge persists attribute values, and our tracking
-    // variables won't know about stale persisted values
-    await rvc.setAttribute('RvcOperationalState', 'operationalState', initialOperationalState, log);
-    log.info(`Set initial operational state to ${initialOperationalState} (0=Stopped, 1=Running, 2=Paused, 3=Error, 64=SeekingCharger, 65=Charging, 66=Docked)`);
-
-    await rvc.setAttribute('RvcRunMode', 'currentMode', initialRunMode, log);
-    log.info(`Set initial run mode to ${initialRunMode} (1=Idle, 2=Cleaning, 3=Mapping)`);
-
-    await rvc.setAttribute('RvcCleanMode', 'currentMode', trackedCleanMode, log);
-    log.info(`Set initial clean mode to ${trackedCleanMode} (0-3=Vacuum suction, 4-7=Vacuum&Mop suction, 8=MopOnly)`);
-
-    // Set initial error state (required by Matter - must always be set)
-    const initialError = initialStatus ? getOperationalErrorFromMova(initialStatus.errorCode) : null;
-    await rvc.setAttribute('RvcOperationalState', 'operationalError', { errorStateId: initialError ?? 0 }, log);
-    trackedError = initialError;
-
-    // Set initial status AFTER device is registered (endpoint must be active)
+    // Override persisted values before accepting commands.
+    await rvc.setStateOf(MatterbridgeRvcCleanModeServer, { currentMode: initialCleanMode });
     if (initialStatus) {
-      updateStatus(initialStatus);
+      await updateStatus(initialStatus);
+    } else {
+      await rvc.setStateOf(MatterbridgeRvcRunModeServer, { currentMode: initialRunMode });
+      await rvc.setStateOf(MatterbridgeRvcOperationalStateServer, { operationalState: initialOperationalState, operationalError: { errorStateId: 0 } });
     }
 
     return {
