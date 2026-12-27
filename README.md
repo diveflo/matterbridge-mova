@@ -15,18 +15,6 @@ The plugin exposes supported MOVA robots as Matter 1.4 Robotic Vacuum Cleaner de
 - Dynamic cloud command routing through each robot's `bindDomain`.
 - MQTT status updates with cloud polling fallback.
 
-## Room progress
-
-Select one room in Apple Home and start cleaning. The plugin marks the room as operating once MOVA reports cleaning. If MOVA confirms a segment clean and has supplied no position, the plugin infers the current room from that single target. A reported position takes priority. The text and room indicators shown in Home depend on the controller.
-
-An empty selection means unrestricted cleaning. For multi-room and whole-home jobs, the plugin reads the robot's position from live map updates and looks up the room on the saved map. It uses MOVA's completed and pending room lists when available. Moving through a doorway alone does not mark the previous room complete.
-
-The S70 Roller can leave the last room pending on the map even after a successful cleanup. During the return trip, the plugin clears the active room and keeps the progress list. It listens for the room cleaning result (MQTT event `4.1`), which arrived about two seconds after charging started in our tests. A successful result completes the last active room only if it is the sole remaining eligible room. Blocked rooms are skipped. Interruptions, manual stops and failures keep completed rooms and mark unfinished rooms skipped.
-
-The plugin matches the result by device and start time for up to ten minutes after the return begins. Starting a new job invalidates the previous one. If a matching result never arrives, unconfirmed rooms stay pending. Tracking uses existing MQTT messages and map downloads without additional cloud requests. Some models may omit position or task data, and delayed updates can cause Apple Home to lag behind the robot.
-
-To check a two-room run, filter the log for `Room tracking` and `Room cleaning result`. For example, `current=2, completed=[3], pending=[2]` means room 3 is finished and the robot is in room 2. A `null` list means the update supplied no list. An empty list means the robot supplied a list with no room IDs. Repeated identical map updates appear only at debug level. The diagnostic lines omit coordinates and map images.
-
 ## Known Limitations
 
 - Model support is intentionally broad (`mova.vacuum.*`) but has currently only been tested on a S70 Roller.
