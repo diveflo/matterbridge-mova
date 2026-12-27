@@ -424,6 +424,33 @@ describe('MOVA platform lifecycle', () => {
     expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
   });
 
+  it.each([null, { ...activeStatus, state: MovaState.Charging, status: MovaStatus.Charging }])(
+    'keeps the latest live report and active polling when an older read resolves to %j',
+    async (oldStatus) => {
+      const { platform, cloud } = createPlatform();
+      (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+      let finishPoll!: (value: DeviceStatus | null) => void;
+      cloud.getDeviceProperties.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishPoll = resolve;
+        }),
+      );
+      await platform.onConfigure();
+      const publish = cloud.onDeviceStatus.mock.calls[0][1];
+      publish(activeStatus);
+      platform.refreshAfterCommand(cloudDevice.did);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+      publish({ ...activeStatus, battery: 79 });
+      finishPoll(oldStatus);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(discoveredDevice.updateStatus).toHaveBeenCalledTimes(2);
+      expect(discoveredDevice.updateStatus).toHaveBeenLastCalledWith({ ...activeStatus, battery: 79 });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it('uses polling when MQTT is unavailable and repairs a missing device timer', async () => {
     const { platform, cloud, log } = createPlatform({ refreshInterval: 120 });
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);

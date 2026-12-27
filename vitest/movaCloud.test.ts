@@ -66,8 +66,8 @@ describe('MOVA cloud response parsing', () => {
 
     const devices = await cloud.getDevices();
 
-    expect(apiCall).toHaveBeenNthCalledWith(1, MOVA_DEVICE_LIST_ENDPOINT, 'POST', { page: 1, pageSize: 100 });
-    expect(apiCall).toHaveBeenNthCalledWith(2, MOVA_DEVICE_LIST_ENDPOINT, 'POST');
+    expect(apiCall).toHaveBeenNthCalledWith(1, MOVA_DEVICE_LIST_ENDPOINT, 'read', { page: 1, pageSize: 100 }, expect.any(AbortSignal));
+    expect(apiCall).toHaveBeenNthCalledWith(2, MOVA_DEVICE_LIST_ENDPOINT, 'read', undefined, apiCall.mock.calls[0][3]);
     expect(devices).toEqual([
       {
         did: 'vacuum-1',
@@ -445,7 +445,7 @@ describe('MOVA cloud map parsing', () => {
     cloud.onRoomUpdate('vacuum-1', roomCallback);
 
     await expect(cloud.tryFetchMapOnStartup('vacuum-1')).resolves.toBe(true);
-    expect((cloud as any).fetchMapFromCloudStorage).toHaveBeenCalledWith('vacuum-1', 'ali_dreame/owner-1/vacuum-1/1');
+    expect((cloud as any).fetchMapFromCloudStorage).toHaveBeenCalledWith('vacuum-1', 'ali_dreame/owner-1/vacuum-1/1', undefined, expect.any(AbortSignal));
     expect(cloud.getCachedRooms('vacuum-1')).toEqual(rooms);
     expect(roomCallback).toHaveBeenCalledWith(rooms);
   });
