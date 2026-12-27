@@ -40,6 +40,7 @@ const mocks = vi.hoisted(() => {
     public connectMqtt = vi.fn(async (_device: MovaDevice, _onConnectionChange: (ready: boolean) => void) => false);
     public onDeviceStatus = vi.fn();
     public onRoomUpdate = vi.fn();
+    public onRoomCleaningResult = vi.fn();
     public disconnect = vi.fn(async () => {});
 
     constructor() {
@@ -92,6 +93,7 @@ const discoveredDevice = {
   model: cloudDevice.model,
   updateStatus: vi.fn(),
   updateRooms: vi.fn(),
+  updateRoomCleaningResult: vi.fn(),
 };
 
 const activeStatus: DeviceStatus = {
@@ -328,6 +330,9 @@ describe('MOVA platform lifecycle', () => {
     cloud.onRoomUpdate.mock.calls[0][1]([], tracking);
     expect(discoveredDevice.updateRooms).toHaveBeenLastCalledWith([], tracking);
     expect(saved.get('rooms_vacuum-1')).toEqual(rooms);
+    const result = { startedAt: Date.now(), outcome: 1, blocked: [] };
+    cloud.onRoomCleaningResult.mock.calls[0][1](result);
+    expect(discoveredDevice.updateRoomCleaningResult).toHaveBeenCalledWith(result);
 
     vi.spyOn(platform as any, 'saveCachedRooms').mockRejectedValueOnce(new Error('cache failed'));
     roomCallback(rooms);

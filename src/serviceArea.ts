@@ -8,11 +8,13 @@
 import { CommonAreaNamespaceTag as Area } from 'matterbridge/matter';
 import { ServiceArea } from 'matterbridge/matter/clusters';
 
-import { MovaState, MovaStatus, type DeviceStatus, type RoomInfo, type RoomTracking } from './types.js';
+import { MovaState, MovaStatus, type DeviceStatus, type RoomCleaningResult, type RoomInfo, type RoomTracking } from './types.js';
 import { RvcOperationalStateValue as Operational, RvcRunModeValue as Mode } from './rvcModes.js';
 
 const Progress = ServiceArea.OperationalStatus;
 const START_CONFIRMATION_MS = 120_000;
+// Includes the trip back to the dock. The S70 sends its record after charging starts.
+const RESULT_WINDOW_MS = 10 * 60_000;
 
 // MOVA seg_inf.type values use a different namespace from Matter's Common Area tags.
 const areaTypes: Partial<Record<number, number>> = {
@@ -56,6 +58,7 @@ function newJob(targets: number[]) {
     unrestricted: targets.length === 0,
     startedAt: Date.now(),
     cleaning: false,
+    segment: false,
     serviced: new Set<number>(),
     completed: new Set<number>(),
     hasProgress: false,
@@ -64,11 +67,23 @@ function newJob(targets: number[]) {
 
 /** Keep the requested work separate from physical location. Never infer a route from selection order. */
 export class RoomProgress {
-  private job?: ReturnType<typeof newJob> & { singleTarget?: number; awaitingStartUntil?: number; firstMap?: RoomTracking };
+  private job?: ReturnType<typeof newJob> & {
+    singleTarget?: number;
+    awaitingStartUntil?: number;
+    firstMap?: RoomTracking;
+    lastActive?: number;
+    returningAt?: number;
+  };
   // Omitted position means no new sample. An explicit null invalidates the last one.
   private position?: number | null;
 
   constructor(private supported: number[]) {}
+
+  // Expire on the next input. The last published list remains available in
+  // Matter even if no record ever arrives. No timer or extra poll is needed.
+  private expireResult(): void {
+    if (this.job?.returningAt !== undefined && Date.now() - this.job.returningAt > RESULT_WINDOW_MS) this.job = undefined;
+  }
 
   start(targets: number[], startedAt = Date.now()): AreaReport {
     this.position = undefined;
@@ -93,44 +108,74 @@ export class RoomProgress {
 
   /** Map messages can arrive between status packets, or after the job has ended. */
   observeMap(sample: RoomTracking): AreaReport | undefined {
+    this.expireResult();
     const job = this.job;
     if (!job || sample.receivedAt < job.startedAt) return;
-    if (!job.cleaning) {
+    const returning = job.returningAt !== undefined;
+    if (!job.cleaning && !returning) {
       if (job.awaitingStartUntil !== undefined) job.firstMap = sample;
       return;
     }
     const { completed, pending, currentArea } = sample;
-    if (currentArea !== undefined) this.position = currentArea !== null && this.supported.includes(currentArea) ? currentArea : null;
-    if (job.unrestricted) {
+    if (!returning && currentArea !== undefined) this.position = currentArea !== null && this.supported.includes(currentArea) ? currentArea : null;
+    if (!returning && job.unrestricted) {
       for (const id of [...(completed ?? []), ...(pending ?? []), this.position]) {
         if (id != null && this.supported.includes(id) && !job.targets.includes(id)) job.targets.push(id);
       }
     }
     // A doorway crossing does not complete a room. Require explicit evidence.
+    const previousCount = job.completed.size;
     for (const id of completed ?? []) {
       if (job.targets.includes(id) && !pending?.includes(id)) job.completed.add(id);
     }
+    // Status is processed first for a combined MQTT packet. Accept explicit
+    // completions from its map, but never activate rooms crossed on the way home.
+    if (returning) return job.completed.size > previousCount ? this.report() : undefined;
     if (completed?.length || pending?.length) job.hasProgress = true;
     if (currentArea === undefined && this.position != null && job.completed.has(this.position)) this.position = null;
     return this.report(this.position ?? job.singleTarget);
   }
 
-  finish(cancelled: boolean, currentArea: number | null = null): AreaReport | undefined {
+  /** Match the cleaning record to the previous run, never an active or future one. */
+  applyResult(result: RoomCleaningResult): AreaReport | undefined {
+    this.expireResult();
+    const job = this.job;
+    if (job?.returningAt === undefined) return;
+    // The device reports whole seconds and may start several seconds after the command.
+    const earliest = Math.floor(job.startedAt / 1000) * 1000;
+    const latest = Math.min(job.startedAt + START_CONFIRMATION_MS, job.returningAt);
+    if (result.startedAt < earliest || result.startedAt > latest) return;
+    if (result.outcome !== 1) return this.finish(true);
+
+    // A job outcome alone is not per-room evidence. Only fill the one gap left
+    // by the S70 when the last room it operated in never moves to the done list.
+    const remaining = job.targets.filter((id) => !job.completed.has(id) && !result.blocked.includes(id));
+    if (remaining.length === 1 && remaining[0] === job.lastActive) job.completed.add(remaining[0]);
+    return this.finish(false, null, result.blocked);
+  }
+
+  finish(cancelled: boolean, currentArea: number | null = null, blocked: number[] = []): AreaReport | undefined {
+    this.expireResult();
     if (!this.job) return;
-    const { targets, serviced, completed, hasProgress } = this.job;
+    const { targets, serviced, completed, hasProgress, segment } = this.job;
+    // Keep the existing fallback for generic cleans without per-room progress.
+    if (!cancelled && !segment && !hasProgress) {
+      for (const id of serviced) completed.add(id);
+    }
     this.position = undefined;
     this.job = undefined;
     return {
       currentArea,
       progress: targets.map((areaId) => ({
         areaId,
-        status: completed.has(areaId) || (!cancelled && !hasProgress && serviced.has(areaId)) ? Progress.Completed : cancelled ? Progress.Skipped : Progress.Pending,
+        status: completed.has(areaId) ? Progress.Completed : cancelled || blocked.includes(areaId) ? Progress.Skipped : Progress.Pending,
         totalOperationalTime: null,
       })),
     };
   }
 
   update(status: DeviceStatus, runMode: number, operational: number, failed: boolean, selection: number[]): AreaReport | undefined {
+    this.expireResult();
     const { state, status: activity, currentArea } = status;
     if (failed || operational === Operational.Error || state === MovaState.Error || activity === MovaStatus.Error) return this.finish(true);
 
@@ -139,6 +184,10 @@ export class RoomProgress {
     const dockBreak = dockBreaks.has(activity) || state === MovaState.Washing || state === MovaState.ReturningAutoEmpty;
     const returning = activity === MovaStatus.BackHome || state === MovaState.GoCharging || state === MovaState.Returning;
     const cleaning = runMode === Mode.Cleaning && operational === Operational.Running && !dockBreak && !returning;
+    if (this.job?.returningAt !== undefined) {
+      if (!cleaning) return;
+      this.job = undefined;
+    }
     if (this.job?.awaitingStartUntil !== undefined && Date.now() > this.job.awaitingStartUntil) {
       this.job = undefined;
       this.position = undefined;
@@ -166,6 +215,7 @@ export class RoomProgress {
     if (paused || dockBreak) return this.report();
 
     if (cleaning) {
+      if (activity === MovaStatus.SegmentCleaning) job.segment = true;
       job.awaitingStartUntil = undefined;
       // With an unrestricted selection, add rooms as they are observed.
       if (!selection.length && this.position != null && !job.targets.includes(this.position)) job.targets.push(this.position);
@@ -179,10 +229,16 @@ export class RoomProgress {
 
     // The immediate post-command read can still show the previous idle state.
     if (job.awaitingStartUntil !== undefined || (state === MovaState.Unknown && activity === MovaStatus.Unknown)) return;
+    if (job.segment) {
+      job.returningAt = Date.now();
+      this.position = undefined;
+      return this.report();
+    }
     return this.finish(false, currentArea === undefined ? null : this.position);
   }
 
   private report(active?: number, inferred?: number): AreaReport {
+    if (active !== undefined && this.job?.targets.includes(active) && !this.job.completed.has(active)) this.job.lastActive = active;
     return {
       currentArea: this.position ?? inferred ?? null,
       progress: (this.job?.targets ?? []).map((areaId) => ({

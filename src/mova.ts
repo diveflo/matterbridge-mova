@@ -11,8 +11,8 @@ import { MatterbridgeServiceAreaServer } from 'matterbridge/behaviors';
 import { RoomProgress, serviceAreas, type AreaReport } from './serviceArea.js';
 import type { MovaPlatform } from './platform.js';
 import type { MovaCloudProtocol } from './movaCloud.js';
-import type { MovaDevice, DeviceStatus, RoomInfo, RoomTracking } from './types.js';
-import { MovaState, MovaStatus, MovaCleaningMode } from './types.js';
+import type { MovaDevice, DeviceStatus, RoomCleaningResult, RoomInfo, RoomTracking } from './types.js';
+import { MovaStatus, MovaCleaningMode } from './types.js';
 import { getOperationalStateFromMova, getOperationalErrorFromMova } from './constants.js';
 import {
   BatChargeState,
@@ -38,6 +38,7 @@ export interface MovaVacuumDevice {
   model: string;
   device: RoboticVacuumCleaner;
   updateStatus: (status: DeviceStatus) => void;
+  updateRoomCleaningResult: (result: RoomCleaningResult) => void;
   updateRooms: (rooms: RoomInfo[], tracking?: RoomTracking) => void;
 }
 
@@ -231,6 +232,7 @@ export async function discoverAndRegisterDevices(
             rvc.setAttribute('RvcOperationalState', 'operationalState', trackedOperationalState, log);
           },
           () => {
+            if (trackedOperationalState === RvcOperationalStateValue.Running) rvc.setAttribute('PowerSource', 'batChargeState', BatChargeState.IsNotCharging, log);
             const pending = roomProgress.start(targetAreas, startedAt);
             if (latestMap && latestMap !== beforeMap) roomProgress.observeMap(latestMap);
             // MQTT can confirm cleaning before the cloud acknowledges the start command.
@@ -360,24 +362,16 @@ export async function discoverAndRegisterDevices(
       rvc.setAttribute('RvcOperationalState', 'operationalError', { errorStateId }, log);
     }
 
-    // Update battery level and charging state (skip 0% - likely from partial MQTT update without battery data)
-    if (status.battery > 0) {
+    // State 6 can linger after status 18 confirms a segment clean. Resolve
+    // charging consistently with Matter even when the update omits battery level.
+    const active = newOperationalState === RvcOperationalStateValue.Running || newOperationalState === RvcOperationalStateValue.SeekingCharger;
+    if (status.battery > 0 || active) {
       try {
-        rvc.setAttribute('PowerSource', 'batPercentRemaining', status.battery * 2, log); // Matter uses 0-200
-
-        // Set charging state based on MovaState AND MovaStatus
-        // Device may report state=DustBagDryingPaused but status=Charging
-        let chargeState: number = BatChargeState.Unknown;
-        const isCharging = status.state === MovaState.Charging || status.status === MovaStatus.Charging;
-        const isChargingComplete = status.status === MovaStatus.ChargingComplete;
-
-        if (isCharging || isChargingComplete) {
-          chargeState = status.battery >= 100 ? BatChargeState.IsAtFullCharge : BatChargeState.IsCharging;
-        } else if ((status.state === MovaState.Idle || status.state === MovaState.Dormant || status.state === MovaState.Sleeping) && status.battery >= 100) {
-          chargeState = BatChargeState.IsAtFullCharge;
-        } else {
-          chargeState = BatChargeState.IsNotCharging;
-        }
+        if (status.battery > 0) rvc.setAttribute('PowerSource', 'batPercentRemaining', status.battery * 2, log); // Matter uses 0-200
+        const charging =
+          newOperationalState === RvcOperationalStateValue.Charging || (newOperationalState === RvcOperationalStateValue.Docked && status.status === MovaStatus.ChargingComplete);
+        const full = status.battery >= 100 && (charging || newOperationalState === RvcOperationalStateValue.Docked);
+        const chargeState = full ? BatChargeState.IsAtFullCharge : charging ? BatChargeState.IsCharging : BatChargeState.IsNotCharging;
         rvc.setAttribute('PowerSource', 'batChargeState', chargeState, log);
         log.debug(`Battery: ${status.battery}%, state: ${status.state}, status: ${status.status}, chargeState: ${chargeState}`);
       } catch {
@@ -397,6 +391,12 @@ export async function discoverAndRegisterDevices(
     }
   }
 
+  function updateRoomCleaningResult(result: RoomCleaningResult): void {
+    const report = roomProgress.applyResult(result);
+    if (report) log.info(`Room cleaning result for ${device.name}: outcome=${result.outcome}`);
+    publishAreas(report);
+  }
+
   function updateRooms(newRooms: RoomInfo[], tracking?: RoomTracking): void {
     if (tracking) latestMap = tracking;
     if (!newRooms.length) {
@@ -407,14 +407,19 @@ export async function discoverAndRegisterDevices(
     const supportedAreas = serviceAreas(newRooms);
     const ids = supportedAreas.map((area) => area.areaId);
     const previous = rvc.stateOf(MatterbridgeServiceAreaServer);
-    const selectedAreas = previous.selectedAreas.filter((id) => ids.includes(id));
     roomProgress.updateRooms(ids);
     const report = tracking && roomProgress.observeMap(tracking);
-    const currentArea = report ? report.currentArea : previous.currentArea != null && ids.includes(previous.currentArea) ? previous.currentArea : null;
-    const progress = report?.progress ?? previous.progress.filter(({ areaId }) => ids.includes(areaId));
-
-    // All references must remain valid when the room list changes.
-    rvc.setStateOf(MatterbridgeServiceAreaServer, { supportedAreas, selectedAreas, currentArea, progress }).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
+    // Avoid replaying an old position or progress list over a pending status
+    // write when a map in the same packet merely refreshes room definitions.
+    const removed = previous.supportedAreas.some(({ areaId }) => !ids.includes(areaId));
+    const filtered = removed
+      ? {
+          selectedAreas: previous.selectedAreas.filter((id) => ids.includes(id)),
+          currentArea: previous.currentArea != null && ids.includes(previous.currentArea) ? previous.currentArea : null,
+          progress: previous.progress.filter(({ areaId }) => ids.includes(areaId)),
+        }
+      : undefined;
+    rvc.setStateOf(MatterbridgeServiceAreaServer, { supportedAreas, ...filtered, ...report }).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
   }
 
   // ============================================================================
@@ -454,6 +459,7 @@ export async function discoverAndRegisterDevices(
       device: rvc,
       updateStatus,
       updateRooms,
+      updateRoomCleaningResult,
     };
   } catch (error) {
     log.error(`Failed to register device ${device.name}: ${error}`);

@@ -20,6 +20,7 @@ import {
   type MovaCountry,
   type RoomInfo,
   type RoomTracking,
+  type RoomCleaningResult,
   MovaState,
   MovaStatus,
   MovaFanSpeed,
@@ -46,6 +47,7 @@ import {
   MOVA_STATUS_VALUES,
   isSupportedModel,
 } from './constants.js';
+import { parseRoomCleaningResult } from './cleaningResult.js';
 import { MovaMapReader } from './mapParser.js';
 
 // Buffer time before token expiry to trigger refresh (5 minutes)
@@ -555,6 +557,7 @@ export class MovaCloudProtocol {
   }
 
   private mapReaders = new Map<string, MovaMapReader>();
+  private lastRoomLog = new Map<string, string>();
 
   private acceptMap(did: string, value: unknown, source: string, receivedAt?: number): boolean {
     let reader = this.mapReaders.get(did);
@@ -570,9 +573,12 @@ export class MovaCloudProtocol {
     if (!rooms.length && !tracking) return false;
     if (receivedAt !== undefined) {
       // Only log decoded room IDs. Raw maps and robot coordinates stay private.
-      this.log.info(
-        `Room tracking (${source}): rooms=${rooms.length}, current=${tracking?.currentArea ?? 'unknown'}, completed=${JSON.stringify(tracking?.completed ?? null)}, pending=${JSON.stringify(tracking?.pending ?? null)}, position=${!!result.hasPosition}, grid=${!!result.hasRoomGrid}`,
-      );
+      const message = `Room tracking (${source}): rooms=${rooms.length}, current=${tracking?.currentArea ?? 'unknown'}, completed=${JSON.stringify(tracking?.completed ?? null)}, pending=${JSON.stringify(tracking?.pending ?? null)}, position=${!!result.hasPosition}, grid=${!!result.hasRoomGrid}`;
+      if (this.lastRoomLog.get(did) === message) this.log.debug(message);
+      else {
+        this.lastRoomLog.set(did, message);
+        this.log.info(message);
+      }
     }
     this.roomUpdateCallbacks.get(did)?.(rooms, tracking);
     return true;
@@ -882,6 +888,13 @@ export class MovaCloudProtocol {
       // Mova wraps the actual message in a "data" field
       // Structure: {"id":X,"did":Y,"data":{"id":X,"method":"properties_changed","params":[...]}}
       const innerData = (data.data as Record<string, unknown>) || data;
+      // MOVA spells this "event_occured". Its arguments describe a past task
+      // and must never be merged into the live property cache.
+      if (innerData.method === 'event_occured' || innerData.method === 'event_occurred') {
+        const result = parseRoomCleaningResult(innerData.params);
+        if (result) this.cleaningResultCallbacks.get(did)?.(result);
+        return;
+      }
       const params = innerData.params as unknown[] | undefined;
 
       // Handle params array (status updates and property changes)
@@ -934,6 +947,11 @@ export class MovaCloudProtocol {
 
   // Callback for room updates received via MQTT
   private roomUpdateCallbacks: Map<string, (rooms: RoomInfo[], tracking?: RoomTracking) => void> = new Map();
+  private cleaningResultCallbacks = new Map<string, (result: RoomCleaningResult) => void>();
+
+  onRoomCleaningResult(did: string, callback: (result: RoomCleaningResult) => void): void {
+    this.cleaningResultCallbacks.set(did, callback);
+  }
 
   /**
    * Register callback for room updates from MQTT.
@@ -1347,6 +1365,8 @@ export class MovaCloudProtocol {
     this.pendingRequests.clear();
     this.deviceStatusCallbacks.clear();
     this.roomUpdateCallbacks.clear();
+    this.cleaningResultCallbacks.clear();
+    this.lastRoomLog.clear();
     this.cachedStatus.clear();
     this.cachedRooms.clear();
     this.mapReaders.clear();
