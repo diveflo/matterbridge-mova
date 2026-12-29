@@ -46,6 +46,7 @@ import {
   isSupportedModel,
 } from './constants.js';
 import { parseRoomCleaningResult } from './cleaningResult.js';
+import { startMqttConnection } from './mqttConnection.js';
 import { MovaMapReader } from './mapParser.js';
 import { checkDeviceReply, mergeStatus } from './miot.js';
 
@@ -68,7 +69,7 @@ const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
 export class MovaCloudProtocol {
   private log: AnsiLogger;
   private session: CloudSession | null = null;
-  private mqttClients: Map<string, MqttClient> = new Map();
+  private mqttConnections = new Map<string, ReturnType<typeof startMqttConnection>>();
   private messageId = 0;
   private shutdown = new AbortController();
   private activePolls = new Map<string, AbortController>();
@@ -230,8 +231,6 @@ export class MovaCloudProtocol {
         country,
         mqttKey,
       };
-
-      this.log.info(`Got MQTT credentials: uid=${this.session.userId}, key length=${mqttKey?.length || 0}`);
 
       this.loginCredentials = { username, password, country };
 
@@ -688,115 +687,27 @@ export class MovaCloudProtocol {
    */
   async connectMqtt(device: MovaDevice, onConnectionChange?: (ready: boolean) => void): Promise<boolean> {
     if (!this.session || !device.bindDomain) {
-      this.log.warn(`Cannot connect MQTT: no session=${!!this.session} or bindDomain=${device.bindDomain}`);
+      this.log.warn('Cannot connect MQTT without a session and broker address');
       return false;
     }
 
-    const { userId: uid, mqttKey: accessToken, token } = this.session;
-    if (!uid || !accessToken) {
-      this.log.warn(`Cannot connect MQTT: missing uid=${!!uid} or access_token=${!!accessToken}`);
-      return false;
-    }
-
-    // Parse bindDomain (format: host:port)
-    const [host, portStr] = device.bindDomain.split(':');
-    const port = parseInt(portStr, 10) || 8883; // Default to 8883 for TLS
-
-    // Generate client ID: p_{uid}_{randomId}_{host}
-    const randomId = Math.random().toString(36).substring(2, 15);
-    const clientId = `p_${uid}_${randomId}_${host}`;
-
-    this.log.info(`Connecting MQTT to ${host}:${port}`);
-
-    try {
-      // Dynamic import of mqtt module
-      const mqtt = await import('mqtt');
-      if (!this.session) return false;
-
-      // Try connecting with access_token as password (most common OAuth pattern)
-      const client = mqtt.connect({
-        host,
-        port,
-        protocol: 'mqtts', // TLS
-        username: uid,
-        password: accessToken,
-        clientId,
-        rejectUnauthorized: false, // Required for Mova's self-signed certificates
-        connectTimeout: 15000,
-        keepalive: 60,
-        clean: true,
-        reconnectPeriod: 5000,
-        resubscribe: false, // Check the broker's grants ourselves on every connection.
-      });
-      // Keep reconnecting clients reachable so shutdown can stop them while offline.
-      this.mqttClients.set(device.did, client);
-
-      return new Promise((resolve) => {
-        const timeout = setTimeout(() => {
-          this.log.warn('MQTT connection timeout after 20s');
-          this.mqttClients.delete(device.did);
-          client.end(true);
-          resolve(false);
-        }, 20000);
-
-        client.on('connect', () => {
-          if (this.mqttClients.get(device.did) !== client) return;
-
-          // A connected socket alone doesn't guarantee that status updates can arrive.
-          const country = this.session?.country || 'eu';
-          const topics = [`/status/${device.did}/${uid}/${device.model}/${country}/`, `/status/${device.did}/#`, `+/${device.did}/#`];
-          client.subscribe(topics, { qos: 0 }, (error, grants, packet) => {
-            if (!client.connected || this.mqttClients.get(device.did) !== client) return;
-            clearTimeout(timeout);
-            // MQTT.js reports an error even if only one of the wildcard topics was denied.
-            const ready = error ? packet?.granted.some((code) => code === 0) : grants?.some((grant) => grant.qos === 0);
-            if (!ready) this.log.warn(`MQTT status subscription failed for ${device.name}: ${error?.message ?? 'no topics granted'}`);
-            onConnectionChange?.(!!ready);
-            resolve(!!ready);
-          });
-
-          // Request map data after connection
-          this.requestMapDataViaMqtt(device.did, client);
-        });
-
-        client.on('error', (err) => {
-          clearTimeout(timeout);
-          onConnectionChange?.(false);
-          this.log.warn(`MQTT error: ${err.message}`);
-          // Log more details for debugging auth issues
-          if (err.message.includes('Not authorized') || err.message.includes('Connection refused')) {
-            this.log.debug(`Auth may have failed. uid=${uid}, token preview=${token.substring(0, 20)}...`);
-          }
-          resolve(false);
-        });
-
-        client.on('offline', () => {
-          onConnectionChange?.(false);
-          this.log.debug('MQTT client went offline');
-        });
-
-        client.on('reconnect', () => {
-          this.log.debug('MQTT client reconnecting...');
-        });
-
-        client.on('message', (topic, payload) => {
-          this.handleMqttMessage(device.did, topic, payload.toString());
-        });
-
-        client.on('close', () => {
-          onConnectionChange?.(false);
-          this.log.debug(`MQTT connection closed for ${device.name}`);
-        });
-
-        client.on('end', () => {
-          clearTimeout(timeout);
-          resolve(false);
-        });
-      });
-    } catch (error) {
-      this.log.error(`MQTT connection failed: ${error}`);
-      return false;
-    }
+    this.mqttConnections.get(device.did)?.stop();
+    const connection = startMqttConnection({
+      device,
+      bindDomain: device.bindDomain,
+      log: this.log,
+      getSession: async (rejected) => {
+        // Another device or cloud request may already have replaced the rejected token.
+        const refresh = this.refreshPromise ?? (rejected && rejected === this.session ? this.refreshToken() : this.ensureValidToken());
+        const valid = await refresh;
+        return valid ? this.session : null;
+      },
+      onConnectionChange,
+      onReady: (client, signal) => this.requestMapDataViaMqtt(device.did, client, signal),
+      onMessage: (topic, payload, signal) => this.handleMqttMessage(device.did, topic, payload, signal),
+    });
+    this.mqttConnections.set(device.did, connection);
+    return connection.first;
   }
 
   /**
@@ -805,8 +716,9 @@ export class MovaCloudProtocol {
    *
    * @param did
    * @param client
+   * @param signal - Cancel delayed requests when this connection closes.
    */
-  private requestMapDataViaMqtt(did: string, client: MqttClient): void {
+  private requestMapDataViaMqtt(did: string, client: MqttClient, signal: AbortSignal): void {
     const id = ++this.messageId;
     const uid = this.session?.userId || '';
 
@@ -842,9 +754,10 @@ export class MovaCloudProtocol {
       },
     };
 
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (client.connected) client.publish(commandTopic, JSON.stringify(actionMessage), { qos: 0 });
     }, 2000);
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
   }
 
   /**
@@ -853,8 +766,9 @@ export class MovaCloudProtocol {
    * @param did
    * @param _topic - MQTT topic (unused, kept for callback signature)
    * @param payload
+   * @param signal - Lifetime of the MQTT connection.
    */
-  private handleMqttMessage(did: string, _topic: string, payload: string): void {
+  private handleMqttMessage(did: string, _topic: string, payload: string, signal = this.shutdown.signal): void {
     try {
       const data = JSON.parse(payload) as Record<string, unknown>;
 
@@ -908,7 +822,7 @@ export class MovaCloudProtocol {
         if (mapPathProp?.value && typeof mapPathProp.value === 'string') {
           this.log.info(`Received map storage path: ${mapPathProp.value}`);
           // Fetch map data from cloud storage in background
-          this.fetchMapFromCloudStorage(did, mapPathProp.value, Date.now()).catch((err) => {
+          this.fetchMapFromCloudStorage(did, mapPathProp.value, Date.now(), AbortSignal.any([signal, this.requestSignal()])).catch((err) => {
             this.log.debug(`Failed to fetch map from cloud storage: ${err}`);
           });
         }
@@ -1344,11 +1258,11 @@ export class MovaCloudProtocol {
   async disconnect(): Promise<void> {
     this.shutdown.abort();
     this.activePolls.clear();
-    for (const [did, client] of this.mqttClients) {
+    for (const [did, connection] of this.mqttConnections) {
       this.log.info(`Disconnecting from ${did}`);
-      client.end();
+      connection.stop();
     }
-    this.mqttClients.clear();
+    this.mqttConnections.clear();
     this.pendingRequests.clear();
     this.deviceStatusCallbacks.clear();
     this.roomUpdateCallbacks.clear();
