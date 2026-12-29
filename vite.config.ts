@@ -21,6 +21,7 @@ export default defineConfig({
         'src/constants.ts',
         'src/mapParser.ts',
         'src/miot.ts',
+        'src/mqttConnection.ts',
         'src/mova.ts',
         'src/platform.ts',
         'src/rvcModes.ts',

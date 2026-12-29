@@ -164,14 +164,15 @@ describe('MOVA cloud response parsing', () => {
 
 describe('MOVA MQTT status updates', () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.clearAllTimers();
     vi.useRealTimers();
   });
 
-  async function startMqtt() {
-    vi.useFakeTimers();
-    const cloud = createCloud();
-    (cloud as any).session = { userId: 'owner-1', mqttKey: 'key', token: 'token', country: 'eu' };
+  const device = { did: 'vacuum-1', name: 'S70', model: 'mova.vacuum.s70', bindDomain: 'eu.iot.mova-tech.com:19974', mac: '', ownerId: 'owner-1', online: true };
+  const login = (token: string) => Response.json({ access_token: token, expires_in: 3600, uid: 'owner-1' });
+
+  function mockClient() {
     const client = Object.assign(new EventEmitter(), {
       connected: true,
       subscribe: vi.fn(),
@@ -179,49 +180,193 @@ describe('MOVA MQTT status updates', () => {
       end: vi.fn(),
     });
     connect.mockReturnValueOnce(client);
-    const onConnectionChange = vi.fn();
-    const result = cloud.connectMqtt(
-      { did: 'vacuum-1', name: 'S70', model: 'mova.vacuum.s70', bindDomain: 'eu.iot.mova-tech.com', mac: '', ownerId: 'owner-1', online: true },
-      onConnectionChange,
-    );
-    await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
-    client.emit('connect');
-    return { cloud, client, onConnectionChange, result };
+    return client;
   }
 
-  it('requires a granted subscription on each connection and stops reconnecting clients on shutdown', async () => {
+  async function startMqtt(connected = true) {
+    vi.useFakeTimers();
+    const log = createLog();
+    const cloud = new MovaCloudProtocol(log as never);
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(login('original-secret-token-value'));
+    vi.stubGlobal('fetch', fetch);
+    await cloud.login('test', 'password', 'eu');
+    fetch.mockClear();
+    const client = mockClient();
+    const onConnectionChange = vi.fn();
+    const result = cloud.connectMqtt(device, onConnectionChange);
+    await vi.advanceTimersByTimeAsync(0);
+    if (connected) client.emit('connect');
+    return { cloud, log, fetch, client, onConnectionChange, result };
+  }
+
+  it('switches back from polling only after a grant and accepts partial wildcard denial', async () => {
     const { cloud, client, onConnectionChange, result } = await startMqtt();
-    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ resubscribe: false }));
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ port: 19974, reconnectPeriod: 0, resubscribe: false }));
     expect(onConnectionChange).not.toHaveBeenCalled();
     client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
     await expect(result).resolves.toBe(true);
     expect(onConnectionChange).toHaveBeenLastCalledWith(true);
 
-    client.connected = false;
     client.emit('offline');
-    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
     client.emit('close');
-    client.connected = true;
-    client.emit('connect');
-    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
-    client.subscribe.mock.calls[1][2](new Error('wildcard denied'), [], { granted: [0, 128, 128] });
-    expect(onConnectionChange).toHaveBeenLastCalledWith(true);
-    client.connected = false;
-    client.emit('close');
-    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
-    await cloud.disconnect();
+    client.emit('end');
+    expect(onConnectionChange.mock.calls).toEqual([[true], [false]]);
     expect(client.end).toHaveBeenCalledOnce();
+    const next = mockClient();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connect).toHaveBeenCalledTimes(2);
+    next.emit('connect');
+    expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+    next.subscribe.mock.calls[0][2](new Error('wildcard denied'), [], { granted: [0, 128, 128] });
+    expect(onConnectionChange).toHaveBeenLastCalledWith(true);
+    await cloud.disconnect();
+    expect(next.end).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('keeps fallback polling when subscriptions fail and ignores late grants after shutdown', async () => {
-    const { cloud, client, onConnectionChange, result } = await startMqtt();
-    client.subscribe.mock.calls[0][2](new Error('denied'), [], { granted: [128, 128, 128] });
+  it.each(['connect', 'subscribe', 'denied'])('recovers after the first %s failure and ignores late grants', async (failure) => {
+    const { cloud, client, onConnectionChange, result } = await startMqtt(failure !== 'connect');
+    if (failure === 'denied') client.subscribe.mock.calls[0][2](new Error('denied'), [], { granted: [128, 128, 128] });
+    else await vi.advanceTimersByTimeAsync(20_000);
     await expect(result).resolves.toBe(false);
+    expect(client.end).toHaveBeenCalledWith(true);
     expect(onConnectionChange).toHaveBeenLastCalledWith(false);
+    expect(client.publish).not.toHaveBeenCalled();
+
+    const next = mockClient();
+    await vi.advanceTimersByTimeAsync(5000);
     client.emit('connect');
-    await cloud.disconnect();
-    client.subscribe.mock.calls[1][2](null, [{ qos: 0 }]);
+    client.subscribe.mock.calls[0]?.[2](null, [{ qos: 0 }]);
     expect(onConnectionChange).not.toHaveBeenCalledWith(true);
+    next.emit('connect');
+    next.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    expect(onConnectionChange).toHaveBeenLastCalledWith(true);
+    await cloud.disconnect();
+  });
+
+  it('backs off to five minutes, resets after a grant and cancels pending retries on shutdown', async () => {
+    const { cloud, client, result } = await startMqtt(false);
+    let current = client;
+    for (const delay of [5, 10, 20, 40, 80, 160, 300, 300]) {
+      const count = connect.mock.calls.length;
+      current.emit('error', new Error('unreachable'));
+      current.emit('close');
+      current = mockClient();
+      await vi.advanceTimersByTimeAsync(delay * 1000 - 1);
+      expect(connect).toHaveBeenCalledTimes(count);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connect).toHaveBeenCalledTimes(count + 1);
+    }
+    await expect(result).resolves.toBe(false);
+    current.emit('connect');
+    current.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    current.emit('close');
+    connect.mockImplementationOnce(() => {
+      throw new Error('socket setup failed');
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connect).toHaveBeenCalledTimes(10);
+    await cloud.disconnect();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(connect).toHaveBeenCalledTimes(10);
+  });
+
+  it('uses the latest cloud session when a previously healthy connection drops', async () => {
+    const { cloud, client, fetch, result } = await startMqtt();
+    client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    await result;
+    fetch.mockResolvedValueOnce(login('rotated'));
+    await cloud.login('test', 'password', 'eu');
+    client.emit('close');
+    mockClient();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connect).toHaveBeenLastCalledWith(expect.objectContaining({ password: 'rotated' }));
+    expect(fetch).toHaveBeenCalledOnce();
+    await cloud.disconnect();
+  });
+
+  it('refreshes an expiring token before reconnecting and retries failed login without sending stale credentials', async () => {
+    const { cloud, client, fetch } = await startMqtt();
+    client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    await vi.advanceTimersByTimeAsync(56 * 60_000);
+    client.emit('close');
+    fetch.mockResolvedValueOnce(new Response(null, { status: 503 })).mockResolvedValueOnce(login('renewed'));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connect).toHaveBeenCalledOnce();
+    mockClient();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(connect).toHaveBeenLastCalledWith(expect.objectContaining({ password: 'renewed' }));
+    await cloud.disconnect();
+  });
+
+  it('shares one forced refresh across refused clients and avoids repeated login and credential logging', async () => {
+    const { cloud, client, log, fetch } = await startMqtt(false);
+    const other = mockClient();
+    const otherResult = cloud.connectMqtt({ ...device, did: 'vacuum-2' });
+    await vi.advanceTimersByTimeAsync(0);
+    const refused = Object.assign(new Error('Connection refused: Not authorized original-secret-token-value'), { code: 5 });
+    client.emit('error', refused);
+    other.emit('error', refused);
+    await expect(otherResult).resolves.toBe(false);
+    fetch.mockResolvedValueOnce(login('replacement'));
+    const next = mockClient();
+    mockClient();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(connect.mock.calls.slice(2).map(([options]) => options.password)).toEqual(['replacement', 'replacement']);
+    next.emit('error', refused);
+    mockClient();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(connect).toHaveBeenCalledTimes(5);
+    expect(JSON.stringify(Object.values(log).map((method) => method.mock.calls))).not.toContain('original-secret');
+    await cloud.disconnect();
+  });
+
+  it('does not open a client when shutdown interrupts an authentication refresh', async () => {
+    const { cloud, client, fetch } = await startMqtt(false);
+    client.emit('error', Object.assign(new Error('bad password'), { code: 4 }));
+    let finish!: (response: Response) => void;
+    fetch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+    await cloud.disconnect();
+    finish(login('too-late'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('cancels a superseded connection, its pending map work and any late messages or errors', async () => {
+    const { cloud, client, onConnectionChange, result } = await startMqtt();
+    client.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    await result;
+    const publish = vi.fn();
+    cloud.onDeviceStatus(device.did, publish);
+    const download = vi.spyOn(cloud as any, 'fetchMapFromCloudStorage').mockResolvedValue(undefined);
+    const report = (...params: unknown[]) => client.emit('message', '/status/vacuum-1/', Buffer.from(JSON.stringify({ data: { params } })));
+    report(prop(6, 3, 'map'));
+    const signal = download.mock.calls[0][3] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    const next = mockClient();
+    const pending = cloud.connectMqtt(device, onConnectionChange);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signal.aborted).toBe(true);
+    expect(client.end).toHaveBeenCalledOnce();
+    report(prop(2, 1, 1), prop(4, 1, 18));
+    client.emit('error', new Error('late'));
+    client.emit('close');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(client.publish).toHaveBeenCalledTimes(2);
+    expect(publish).not.toHaveBeenCalled();
+    expect(connect).toHaveBeenCalledTimes(2);
+    next.emit('connect');
+    await cloud.disconnect();
+    await expect(pending).resolves.toBe(false);
+    next.subscribe.mock.calls[0][2](null, [{ qos: 0 }]);
+    expect(onConnectionChange.mock.calls).toEqual([[true]]);
   });
 
   it('merges partial suction and battery reports into the cached state without cloud requests', async () => {
