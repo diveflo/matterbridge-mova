@@ -363,36 +363,80 @@ describe('MOVA platform lifecycle', () => {
     expect(cloud.getDeviceProperties.mock.calls.filter(([did]) => did === cloudDevice.did)).toHaveLength(96);
   });
 
-  it('replaces the timer on disconnect and reconnect, including after an initial MQTT failure', async () => {
+  it.each([
+    [13, 14, 120],
+    [13, 6, 120],
+    [1, 18, 15],
+    [1, 3, 15],
+    [5, 3, 15],
+    [6, 6, 120],
+    [22, 6, 120],
+  ])('polls the S70 on fallback for state %i and status %i every %i seconds', async (state, status, seconds) => {
+    const { platform, cloud } = createPlatform();
+    const device = { ...cloudDevice, model: 'mova.vacuum.r5769a' };
+    (platform as any).devices.set(device.did, discoveredDevice);
+    (platform as any).cloudDevices.set(device.did, device);
+    const snapshot = { ...activeStatus, state, status };
+    cloud.getDeviceProperties.mockResolvedValue(snapshot);
+    await platform.onConfigure();
+    cloud.onDeviceStatus.mock.calls[0][1](snapshot);
+    await vi.advanceTimersByTimeAsync(seconds * 1000 - 1);
+    expect(cloud.getDeviceProperties).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(seconds * 1000);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps state-based polling for models without the S70 observations', async () => {
+    const { platform, cloud } = createPlatform();
+    (platform as any).devices.set(cloudDevice.did, discoveredDevice);
+    (platform as any).cloudDevices.set(cloudDevice.did, { ...cloudDevice, model: 'mova.vacuum.r2582a' });
+    await platform.onConfigure();
+    cloud.onDeviceStatus.mock.calls[0][1]({ ...activeStatus, state: 13, status: 14 });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+  });
+
+  it('reconciles once on recovery, including after an initial MQTT failure, and resumes the normal timer', async () => {
     const { platform, cloud } = createPlatform({ refreshInterval: 300 });
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);
     (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
     await platform.onConfigure();
     const connectionChanged = cloud.connectMqtt.mock.calls[0][1];
-    const publish = cloud.onDeviceStatus.mock.calls[0][1];
+    cloud.getDeviceProperties.mockResolvedValue(activeStatus);
     connectionChanged(true);
-    publish(activeStatus);
+    connectionChanged(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    expect(discoveredDevice.updateStatus).toHaveBeenCalledExactlyOnceWith(activeStatus);
     connectionChanged(false);
     await vi.advanceTimersByTimeAsync(14_999);
-    expect(cloud.getDeviceProperties).not.toHaveBeenCalled();
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
     connectionChanged(false); // close after offline must not postpone the poll
     await vi.advanceTimersByTimeAsync(1);
-    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
 
+    const docked = { ...activeStatus, state: MovaState.Charging, status: MovaStatus.Charging };
+    cloud.getDeviceProperties.mockResolvedValue(docked);
     connectionChanged(true);
-    publish({ ...activeStatus, state: MovaState.Charging });
-    await vi.advanceTimersByTimeAsync(899_999);
-    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(3);
+    expect(discoveredDevice.updateStatus).toHaveBeenLastCalledWith(docked);
+    await vi.advanceTimersByTimeAsync(899_998);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(4);
     connectionChanged(false);
     await vi.advanceTimersByTimeAsync(299_999);
-    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(4);
     await vi.advanceTimersByTimeAsync(1);
-    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(5);
     await platform.onShutdown();
     connectionChanged(true);
     platform.refreshAfterCommand(cloudDevice.did);
     await vi.advanceTimersByTimeAsync(900_000);
-    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(5);
   });
 
   it('refreshes immediately after commands and queues a single fresh read behind an in-flight poll', async () => {

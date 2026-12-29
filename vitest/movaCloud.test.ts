@@ -83,39 +83,44 @@ describe('MOVA cloud response parsing', () => {
     ]);
   });
 
-  it('parses wrapped get_properties responses into a complete DeviceStatus', async () => {
+  it('reads the S70 docked snapshot in one request using the observed property addresses', async () => {
     const cloud = createCloud();
-    (cloud as any).sendCloudCommand = vi.fn(async () => ({
-      result: [
-        prop(MIOT_PROPERTIES.operatingMode.siid, MIOT_PROPERTIES.operatingMode.piid, MovaState.Cleaning),
-        prop(MIOT_PROPERTIES.deviceStatus.siid, MIOT_PROPERTIES.deviceStatus.piid, MovaStatus.Sweeping),
-        prop(MIOT_PROPERTIES.batteryLevel.siid, MIOT_PROPERTIES.batteryLevel.piid, 81),
-        prop(MIOT_PROPERTIES.suctionLevel.siid, MIOT_PROPERTIES.suctionLevel.piid, MovaFanSpeed.Max),
-        prop(MIOT_PROPERTIES.waterFlow.siid, MIOT_PROPERTIES.waterFlow.piid, MovaWaterFlow.High),
-        prop(MIOT_PROPERTIES.cleaningMode.siid, MIOT_PROPERTIES.cleaningMode.piid, MovaCleaningMode.Sweeping),
-        prop(MIOT_PROPERTIES.deviceFault.siid, MIOT_PROPERTIES.deviceFault.piid, MovaErrorCode.None),
-        prop(MIOT_PROPERTIES.waterTankInstalled.siid, MIOT_PROPERTIES.waterTankInstalled.piid, 1),
-        prop(MIOT_PROPERTIES.mopPadInstalled.siid, MIOT_PROPERTIES.mopPadInstalled.piid, 0),
-        prop(MIOT_PROPERTIES.dustCollectionStatus.siid, MIOT_PROPERTIES.dustCollectionStatus.piid, 2),
-        prop(MIOT_PROPERTIES.cleanWaterTankStatus.siid, MIOT_PROPERTIES.cleanWaterTankStatus.piid, 3),
-        prop(MIOT_PROPERTIES.dirtyWaterTankStatus.siid, MIOT_PROPERTIES.dirtyWaterTankStatus.piid, 4),
-      ],
-    }));
+    const result = [
+      prop(2, 1, 13),
+      prop(2, 2, 0),
+      prop(3, 1, 90),
+      prop(3, 2, 1),
+      prop(4, 1, 14),
+      prop(4, 4, 2),
+      prop(4, 5, 2),
+      prop(4, 7, 0),
+      prop(4, 17, 0),
+      prop(4, 23, 2),
+      prop(4, 25, 0),
+      prop(15, 5, 0),
+      prop(28, 47, 90),
+    ];
+    const send = vi.fn().mockResolvedValue({ result });
+    (cloud as any).sendCloudCommand = send;
 
-    await expect(cloud.getDeviceProperties('vacuum-1')).resolves.toEqual({
-      state: MovaState.Cleaning,
-      status: MovaStatus.Sweeping,
-      battery: 81,
-      fanSpeed: MovaFanSpeed.Max,
-      waterFlow: MovaWaterFlow.High,
-      cleaningMode: MovaCleaningMode.Sweeping,
-      errorCode: MovaErrorCode.None,
-      waterTankInstalled: true,
-      mopPadInstalled: false,
-      dustCollectionStatus: 2,
-      cleanWaterTankStatus: 3,
-      dirtyWaterTankStatus: 4,
+    await expect(cloud.getDeviceProperties('vacuum-1')).resolves.toStrictEqual({
+      state: 13,
+      status: 14,
+      battery: 90,
+      fanSpeed: 2,
+      waterFlow: 2,
+      cleaningMode: 2,
+      errorCode: 0,
+      chargingState: 1,
+      taskStatus: 0,
+      cleaningPaused: 0,
+      selfWashBaseStatus: 0,
+      autoEmptyStatus: 0,
+      batteryChargeLevel: 90,
     });
+    const addresses = result.map(({ siid, piid }) => ({ siid, piid }));
+    expect(send).toHaveBeenCalledExactlyOnceWith('vacuum-1', 'get_properties', expect.arrayContaining(addresses), expect.any(AbortSignal));
+    expect(send.mock.calls[0][2]).toHaveLength(addresses.length);
   });
 
   it('ignores failed property entries and falls back to safe defaults', async () => {
@@ -133,11 +138,12 @@ describe('MOVA cloud response parsing', () => {
       waterFlow: MovaWaterFlow.Medium,
       cleaningMode: undefined,
       errorCode: MovaErrorCode.None,
-      waterTankInstalled: undefined,
-      mopPadInstalled: undefined,
-      dustCollectionStatus: undefined,
-      cleanWaterTankStatus: undefined,
-      dirtyWaterTankStatus: undefined,
+      chargingState: undefined,
+      taskStatus: undefined,
+      cleaningPaused: undefined,
+      selfWashBaseStatus: undefined,
+      autoEmptyStatus: undefined,
+      batteryChargeLevel: undefined,
     });
   });
 

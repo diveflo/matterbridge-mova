@@ -198,7 +198,7 @@ const movaErrorToOperationalError: Partial<Record<MovaErrorCode, number | null>>
   [MovaErrorCode.ReturnFailed]: RvcOperationalErrorId.FailedToFindChargingDock,
 };
 
-// MIOT Property IDs (siid/piid pairs)
+// Status properties requested together in one get_properties call (siid/piid pairs).
 export const MIOT_PROPERTIES = {
   operatingMode: { siid: 2, piid: 1 } as MiotProperty,
   deviceFault: { siid: 2, piid: 2 } as MiotProperty,
@@ -209,11 +209,10 @@ export const MIOT_PROPERTIES = {
   waterFlow: { siid: 4, piid: 5 } as MiotProperty,
   cleaningMode: { siid: 4, piid: 23 } as MiotProperty,
   selfWashBaseStatus: { siid: 4, piid: 25 } as MiotProperty,
-  waterTankInstalled: { siid: 5, piid: 1 } as MiotProperty,
-  mopPadInstalled: { siid: 5, piid: 2 } as MiotProperty,
-  dustCollectionStatus: { siid: 9, piid: 1 } as MiotProperty,
-  cleanWaterTankStatus: { siid: 9, piid: 2 } as MiotProperty,
-  dirtyWaterTankStatus: { siid: 9, piid: 3 } as MiotProperty,
+  taskStatus: { siid: 4, piid: 7 } as MiotProperty,
+  cleaningPaused: { siid: 4, piid: 17 } as MiotProperty,
+  autoEmptyStatus: { siid: 15, piid: 5 } as MiotProperty,
+  batteryChargeLevel: { siid: 28, piid: 47 } as MiotProperty,
 };
 
 // MIOT Action IDs (siid/aiid pairs)

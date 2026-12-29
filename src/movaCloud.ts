@@ -422,26 +422,6 @@ export class MovaCloudProtocol {
    * @param did
    */
   async getDeviceProperties(did: string): Promise<DeviceStatus | null> {
-    const props = [
-      // Core status properties
-      { siid: MIOT_PROPERTIES.batteryLevel.siid, piid: MIOT_PROPERTIES.batteryLevel.piid },
-      { siid: MIOT_PROPERTIES.chargingState.siid, piid: MIOT_PROPERTIES.chargingState.piid },
-      { siid: MIOT_PROPERTIES.deviceFault.siid, piid: MIOT_PROPERTIES.deviceFault.piid },
-      { siid: MIOT_PROPERTIES.deviceStatus.siid, piid: MIOT_PROPERTIES.deviceStatus.piid },
-      { siid: MIOT_PROPERTIES.operatingMode.siid, piid: MIOT_PROPERTIES.operatingMode.piid },
-      { siid: MIOT_PROPERTIES.suctionLevel.siid, piid: MIOT_PROPERTIES.suctionLevel.piid },
-      { siid: MIOT_PROPERTIES.waterFlow.siid, piid: MIOT_PROPERTIES.waterFlow.piid },
-      { siid: MIOT_PROPERTIES.cleaningMode.siid, piid: MIOT_PROPERTIES.cleaningMode.piid },
-      { siid: MIOT_PROPERTIES.selfWashBaseStatus.siid, piid: MIOT_PROPERTIES.selfWashBaseStatus.piid },
-      // Accessory status (water tank, mop pad)
-      { siid: MIOT_PROPERTIES.waterTankInstalled.siid, piid: MIOT_PROPERTIES.waterTankInstalled.piid },
-      { siid: MIOT_PROPERTIES.mopPadInstalled.siid, piid: MIOT_PROPERTIES.mopPadInstalled.piid },
-      // Dock/base station status
-      { siid: MIOT_PROPERTIES.dustCollectionStatus.siid, piid: MIOT_PROPERTIES.dustCollectionStatus.piid },
-      { siid: MIOT_PROPERTIES.cleanWaterTankStatus.siid, piid: MIOT_PROPERTIES.cleanWaterTankStatus.piid },
-      { siid: MIOT_PROPERTIES.dirtyWaterTankStatus.siid, piid: MIOT_PROPERTIES.dirtyWaterTankStatus.piid },
-    ];
-
     // A newer poll, a command or a live update supersedes this snapshot. Check
     // again after the await in case the reply was already queued on cancellation.
     this.activePolls.get(did)?.abort();
@@ -449,7 +429,7 @@ export class MovaCloudProtocol {
     this.activePolls.set(did, poll);
     const signal = AbortSignal.any([this.requestSignal(), poll.signal]);
     try {
-      const response = await this.sendCloudCommand(did, 'get_properties', props, signal);
+      const response = await this.sendCloudCommand(did, 'get_properties', Object.values(MIOT_PROPERTIES), signal);
       if (signal.aborted) return null;
       const status = mergeStatus(did, response, 'poll', this.cachedStatus.get(did));
       if (!status) return null;
