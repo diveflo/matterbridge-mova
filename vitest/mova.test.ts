@@ -610,7 +610,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.BackHome, currentArea: 11 }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 11, progress: [{ areaId: 12, status: 3 }] }));
     registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping }));
-    await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 0 }] }));
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null, progress: [] }));
   });
 
   it('keeps MQTT progress when the start command acknowledgement arrives later', async () => {
@@ -621,7 +621,7 @@ describe('MOVA robotic vacuum endpoint', () => {
       return true;
     });
     await run(2);
-    await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] }));
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [12], currentArea: 12, progress: [{ areaId: 12, status: 1 }] }));
   });
 
   it('keeps a map that arrives before the cloud acknowledgement and cleaning confirmation', async () => {
@@ -814,14 +814,110 @@ describe('MOVA robotic vacuum endpoint', () => {
     );
   });
 
+  it('switches from a Matter Office clean to the live MOVAhome bedroom and bathroom plan', async () => {
+    const roomList = ['Hall', 'Bedroom', 'Bathroom', 'Office', 'Kitchen'].map((name, index) => ({ id: index + 1, name }));
+    const { registered, run, select, areas, cloud, log } = await createRegisteredVacuum({ roomList });
+    const first = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(first);
+    const cleaning = status({ state: 1, status: 18 });
+    const returning = status({ state: 5, status: 3 });
+    const result = (startedAt: number) => registered.updateRoomCleaningResult({ startedAt: Math.floor(startedAt / 1000) * 1000, outcome: 1, blocked: [] });
+    await select([4]);
+    await run(2);
+    await registered.updateStatus(cleaning);
+    await registered.updateStatus(returning);
+    await registered.updateStatus(status());
+    result(first);
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [4], progress: [{ areaId: 4, status: 3 }] }));
+
+    // No SelectAreas or Start command for the next job. The first map still places the robot in the office.
+    const second = first + 1_430_000;
+    clock.mockReturnValue(second);
+    await registered.updateStatus(cleaning);
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null, progress: [] }));
+    registered.updateRooms(roomList, { receivedAt: second, currentArea: 4, pending: [2, 3] });
+    const check = (currentArea: number | null, bedroom: number, bathroom: number) =>
+      vi.waitFor(() =>
+        expect(areas()).toMatchObject({
+          selectedAreas: [2, 3],
+          currentArea,
+          progress: [
+            { areaId: 2, status: bedroom },
+            { areaId: 3, status: bathroom },
+          ],
+        }),
+      );
+    await check(4, 0, 0);
+    for (const currentArea of [5, 1, 2]) {
+      registered.updateRooms([], { receivedAt: second, currentArea });
+      await registered.updateStatus(cleaning);
+      await check(currentArea, currentArea === 2 ? 1 : 0, 0);
+    }
+    registered.updateRooms([], { receivedAt: second, currentArea: 2, completed: [2], pending: [3] });
+    await check(2, 3, 0);
+    registered.updateRooms([], { receivedAt: second, currentArea: 1 });
+    await check(1, 3, 0);
+    registered.updateRooms([], { receivedAt: second, currentArea: 3, completed: [2], pending: [3] });
+    await check(3, 3, 1);
+    clock.mockReturnValue(second + 985_000);
+    await registered.updateStatus(returning);
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 4, pending: [3] });
+    await registered.updateStatus(status());
+    result(second);
+    await vi.waitFor(() =>
+      expect(areas()).toMatchObject({
+        selectedAreas: [4],
+        currentArea: null,
+        progress: [
+          { areaId: 2, status: 3 },
+          { areaId: 3, status: 3 },
+        ],
+      }),
+    );
+    expect(cloud.cleanRooms).toHaveBeenCalledOnce();
+    expect(cloud.startCleaning).not.toHaveBeenCalled();
+    expect(log.error).not.toHaveBeenCalled();
+    await run(2);
+    expect(cloud.cleanRooms).toHaveBeenLastCalledWith(movaDevice.did, [4], 1, expect.any(Number), expect.any(Number));
+  });
+
+  it('keeps a newer Matter selection across live app maps and the final record', async () => {
+    const { registered, run, select, areas, cloud } = await createRegisteredVacuum();
+    await select([11]);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    const receivedAt = Date.now();
+    registered.updateRooms([], { receivedAt, currentArea: 11, pending: [11] });
+    await vi.waitFor(() => expect(areas().progress).toMatchObject([{ areaId: 11, status: 1 }]));
+    await select([12]);
+    registered.updateRooms([], { receivedAt, currentArea: 11, completed: [11] });
+    await registered.updateStatus(status());
+    registered.updateRoomCleaningResult({ startedAt: receivedAt, outcome: 1, blocked: [] });
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [12], currentArea: null, progress: [{ areaId: 11, status: 3 }] }));
+    await run(2);
+    expect(cloud.cleanRooms).toHaveBeenCalledExactlyOnceWith(movaDevice.did, [12], 1, expect.any(Number), expect.any(Number));
+  });
+
+  it('requires reselection if a room in the saved Matter selection disappears during an app clean', async () => {
+    const { registered, run, select, areas, cloud } = await createRegisteredVacuum();
+    await select([12]);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 11, pending: [11] });
+    await vi.waitFor(() => expect(areas().selectedAreas).toEqual([11]));
+    registered.updateRooms([rooms[0]]);
+    await registered.updateStatus(status());
+    await vi.waitFor(() => expect(areas().selectedAreas).toEqual([]));
+    expect((await run(2)).status).toBe(ModeStatus.InvalidInMode);
+    expect(cloud.startCleaning).not.toHaveBeenCalled();
+  });
+
   it('does not attach a stale single-room request to an external clean', async () => {
     const { registered, run, select, areas } = await createRegisteredVacuum();
     const now = vi.spyOn(Date, 'now').mockReturnValue(0);
     await select([11]);
     await run(2);
     now.mockReturnValue(180_000);
-    registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
-    await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: null, progress: [{ areaId: 11, status: 0 }] }));
+    await registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null, progress: [] }));
   });
 
   it('logs failed progress writes without rejecting a successful command', async () => {

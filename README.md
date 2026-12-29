@@ -10,6 +10,7 @@ The plugin exposes supported MOVA robots as Matter 1.4 Robotic Vacuum Cleaner de
 - Automatic discovery of MOVA robot vacuums.
 - Matter RVC support for run mode, clean mode, suction variants, operational state, battery, and service areas.
 - Room selection and per-room progress through the Matter Service Area cluster.
+- For room cleans started in MOVAhome, Matter shows the tasks reported by the live map. When the robot heads home, the plugin restores the previous Matter selection unless you chose new rooms during the clean.
 - Suction selection through exposed Matter clean modes where the controller supports them.
 - Configurable behavior for Apple Home's combined Vacuum & Mop mode.
 - Dynamic cloud command routing through each robot's `bindDomain`.

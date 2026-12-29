@@ -46,6 +46,7 @@ export function serviceAreas(rooms: RoomInfo[]): ServiceArea.Area[] {
 }
 
 export interface AreaReport {
+  selectedAreas?: number[];
   currentArea: number | null;
   progress?: ServiceArea.Progress[];
 }
@@ -68,6 +69,8 @@ function newJob(targets: number[]) {
 /** Keep the requested work separate from physical location. Never infer a route from selection order. */
 export class RoomProgress {
   private job?: ReturnType<typeof newJob> & {
+    // A live app plan is temporary. Keep the controller's next Start selection separate.
+    external?: { previousSelection?: number[]; plan: Set<number> };
     singleTarget?: number;
     awaitingStartUntil?: number;
     firstMap?: RoomTracking;
@@ -86,16 +89,39 @@ export class RoomProgress {
   }
 
   start(targets: number[], startedAt = Date.now()): AreaReport {
+    // A live report before the cloud acknowledgement can look like an external start.
+    const selection = this.restoreSelection();
     this.position = undefined;
     // Allow a stale immediate refresh, but never attach a much later scheduled run to this command.
     this.job = { ...newJob(targets), startedAt, singleTarget: targets.length === 1 ? targets[0] : undefined, awaitingStartUntil: Date.now() + START_CONFIRMATION_MS };
-    return this.report();
+    return { ...this.report(), ...selection };
+  }
+
+  controllerSelection(current: readonly number[]): readonly number[] {
+    return this.job?.external?.previousSelection ?? current;
+  }
+
+  selectionChanged(): void {
+    // A successful SelectAreas takes precedence over a temporary app selection.
+    if (this.job?.external) this.job.external.previousSelection = undefined;
+  }
+
+  private restoreSelection(): Pick<AreaReport, 'selectedAreas'> {
+    const previous = this.job?.external?.previousSelection;
+    if (!previous) return {};
+    this.selectionChanged();
+    return { selectedAreas: previous };
   }
 
   updateRooms(supported: number[]): void {
     this.supported = supported;
     if (this.position != null && !supported.includes(this.position)) this.position = null;
     if (this.job) {
+      const external = this.job.external;
+      if (external) {
+        external.previousSelection = external.previousSelection?.filter((id) => supported.includes(id));
+        for (const id of external.plan) if (!supported.includes(id)) external.plan.delete(id);
+      }
       this.job.targets = this.job.targets.filter((id) => supported.includes(id));
       if (!this.job.unrestricted && !this.job.targets.length) this.job = undefined;
     }
@@ -119,9 +145,12 @@ export class RoomProgress {
     const { completed, pending, currentArea } = sample;
     if (!returning && currentArea !== undefined) this.position = currentArea !== null && this.supported.includes(currentArea) ? currentArea : null;
     if (!returning && job.unrestricted) {
-      for (const id of [...(completed ?? []), ...(pending ?? []), this.position]) {
-        if (id != null && this.supported.includes(id) && !job.targets.includes(id)) job.targets.push(id);
+      for (const id of [...(completed ?? []), ...(pending ?? [])]) {
+        if (!this.supported.includes(id)) continue;
+        job.external?.plan.add(id);
+        if (!job.targets.includes(id)) job.targets.push(id);
       }
+      this.addObservedRoom();
     }
     // A doorway crossing does not complete a room. Require explicit evidence.
     const previousCount = job.completed.size;
@@ -162,9 +191,11 @@ export class RoomProgress {
     if (!cancelled && !segment && !hasProgress) {
       for (const id of serviced) completed.add(id);
     }
+    const selection = this.restoreSelection();
     this.position = undefined;
     this.job = undefined;
     return {
+      ...selection,
       currentArea,
       progress: targets.map((areaId) => ({
         areaId,
@@ -195,7 +226,7 @@ export class RoomProgress {
     if (cleaning && !this.job) {
       // App, scheduled and already-running jobs have no confirmed Matter target.
       this.position = undefined;
-      this.job = newJob(selection);
+      this.job = { ...newJob([]), external: { previousSelection: [...selection], plan: new Set() } };
     }
     const job = this.job;
     if (job) {
@@ -215,10 +246,16 @@ export class RoomProgress {
     if (paused || dockBreak) return this.report();
 
     if (cleaning) {
-      if (activity === MovaStatus.SegmentCleaning) job.segment = true;
+      if (activity === MovaStatus.SegmentCleaning && !job.segment) {
+        job.segment = true;
+        // Generic cleaning can precede status 18. Discard rooms known only from transit.
+        if (job.external) {
+          job.targets = [...job.external.plan];
+          job.lastActive = undefined;
+        }
+      }
       job.awaitingStartUntil = undefined;
-      // With an unrestricted selection, add rooms as they are observed.
-      if (!selection.length && this.position != null && !job.targets.includes(this.position)) job.targets.push(this.position);
+      this.addObservedRoom();
       const active = this.position ?? job.singleTarget;
       if (active !== undefined && job.targets.includes(active)) job.serviced.add(active);
       // Only a confirmed segment clean can corroborate an inferred room location.
@@ -232,14 +269,21 @@ export class RoomProgress {
     if (job.segment) {
       job.returningAt = Date.now();
       this.position = undefined;
-      return this.report();
+      return { ...this.report(), ...this.restoreSelection() };
     }
     return this.finish(false, currentArea === undefined ? null : this.position);
   }
 
+  private addObservedRoom(): void {
+    const job = this.job;
+    // During a MOVAhome segment clean only the task lists identify targets.
+    if (!job?.unrestricted || (job.external && job.segment)) return;
+    if (this.position != null && !job.targets.includes(this.position)) job.targets.push(this.position);
+  }
+
   private report(active?: number, inferred?: number): AreaReport {
     if (active !== undefined && this.job?.targets.includes(active) && !this.job.completed.has(active)) this.job.lastActive = active;
-    return {
+    const report: AreaReport = {
       currentArea: this.position ?? inferred ?? null,
       progress: (this.job?.targets ?? []).map((areaId) => ({
         areaId,
@@ -247,5 +291,7 @@ export class RoomProgress {
         totalOperationalTime: null,
       })),
     };
+    if (this.job?.external?.previousSelection) report.selectedAreas = this.job.segment ? [...this.job.targets] : [];
+    return report;
   }
 }

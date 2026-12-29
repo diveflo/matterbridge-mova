@@ -69,7 +69,7 @@ it('rejects records from another job, including after a new command, and expires
   clock.mockReturnValue(start + 901_000);
   expect(tracker.applyResult({ ...success, startedAt: start + 300_000 })).toBeUndefined();
   expect(map(1, [2, 3])).toBeUndefined();
-  expect(tracker.update(cleaning, Mode.Cleaning, Operational.Running, false, [2, 3])).toMatchObject({ progress: [{ status: 0 }, { status: 0 }] });
+  expect(tracker.update(cleaning, Mode.Cleaning, Operational.Running, false, [2, 3])).toMatchObject({ selectedAreas: [], progress: [] });
 });
 
 it('accepts a final explicit map after BackHome without activating rooms in transit', () => {
@@ -85,7 +85,7 @@ it('discards the previous result when a new app clean starts during the wait', (
   map(2, [3]);
   backHome();
   clock.mockReturnValue(start + 60_000);
-  expect(tracker.update(cleaning, Mode.Cleaning, Operational.Running, false, [2, 3])).toMatchObject({ progress: [{ status: 0 }, { status: 0 }] });
+  expect(tracker.update(cleaning, Mode.Cleaning, Operational.Running, false, [2, 3])).toMatchObject({ selectedAreas: [], progress: [] });
   map(3, [2]);
   backHome();
   expect(tracker.applyResult(success)).toBeUndefined();
@@ -117,4 +117,57 @@ it('never promotes an unseen, blocked or ambiguous room on job success', () => {
   map(3, [2]);
   backHome();
   expect(tracker.applyResult({ ...success, blocked: [3] })).toMatchObject({ progress: [{ status: 3 }, { status: 2 }, { status: 0 }] });
+});
+
+it('builds a stable app selection from partial task lists, even when first observed mid-clean', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(start);
+  const tracker = new RoomProgress([1, 2, 3, 4]);
+  tracker.update(cleaning, Mode.Cleaning, Operational.Running, false, []);
+  expect(tracker.observeMap({ receivedAt: start - 1, pending: [4] })).toBeUndefined();
+  expect(tracker.observeMap({ receivedAt: start, currentArea: 4 })).toMatchObject({ selectedAreas: [], currentArea: 4, progress: [] });
+  expect(tracker.observeMap({ receivedAt: start, currentArea: 1, completed: [2, 99], pending: [3, 3, 99] })).toMatchObject({
+    selectedAreas: [2, 3],
+    progress: [
+      { areaId: 2, status: 3 },
+      { areaId: 3, status: 0 },
+    ],
+  });
+  expect(tracker.observeMap({ receivedAt: start, currentArea: 3, pending: [] })).toMatchObject({
+    selectedAreas: [2, 3],
+    progress: [
+      { areaId: 2, status: 3 },
+      { areaId: 3, status: 1 },
+    ],
+  });
+  tracker.updateRooms([1, 2, 4]);
+  expect(tracker.observeMap({ receivedAt: start, currentArea: 4, pending: [3] })).toMatchObject({ selectedAreas: [2], progress: [{ areaId: 2, status: 3 }] });
+  expect(tracker.finish(true)).toMatchObject({ selectedAreas: [], progress: [{ areaId: 2, status: 3 }] });
+});
+
+it('keeps explicit map targets and drops transit rooms when MOVA confirms a segment clean late', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(start);
+  const tracker = new RoomProgress([1, 2, 3, 4]);
+  tracker.update({ ...cleaning, status: MovaStatus.Sweeping }, Mode.Cleaning, Operational.Running, false, [4]);
+  tracker.observeMap({ receivedAt: start, currentArea: 1, pending: [2, 3] });
+  expect(tracker.update(cleaning, Mode.Cleaning, Operational.Running, false, [])).toMatchObject({
+    selectedAreas: [2, 3],
+    currentArea: 1,
+    progress: [
+      { areaId: 2, status: 0 },
+      { areaId: 3, status: 0 },
+    ],
+  });
+  expect(tracker.update({ ...cleaning, currentArea: 4 }, Mode.Cleaning, Operational.Running, false, [])).toMatchObject({
+    selectedAreas: [2, 3],
+    currentArea: 4,
+    progress: [{ status: 0 }, { status: 0 }],
+  });
+  expect(tracker.finish(true)).toMatchObject({ selectedAreas: [4], progress: [{ status: 2 }, { status: 2 }] });
+});
+
+it('never changes Matter targets based on a conflicting map list', () => {
+  const { map } = setup([4]);
+  const report = map(2, [1], [2, 3]);
+  expect(report).not.toHaveProperty('selectedAreas');
+  expect(report).toMatchObject({ currentArea: 2, progress: [{ areaId: 4, status: 0 }] });
 });
