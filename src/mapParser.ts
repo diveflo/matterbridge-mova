@@ -90,6 +90,7 @@ function findContainingJson(source: string, property: string): Record<string, un
 // frames. See https://github.com/JustAnotherPU/mova-local-ha/blob/main/docs/ENTITIES.md (section 6).
 const HEADER = 27;
 const MAX_FRAME = 8 * 1024 * 1024;
+export const MAX_MAP_BYTES = MAX_FRAME * 2; // Allow for encoded map payloads.
 
 interface Layer {
   tail: Record<string, unknown>;
@@ -110,10 +111,11 @@ interface Layer {
 }
 
 function decodeLayer(input: unknown, marker: 'rism' | 'seg_inf'): Layer | undefined {
+  if (Buffer.isBuffer(input) && input.length > MAX_MAP_BYTES) return;
   if (Buffer.isBuffer(input) && input[0] !== 0x78) input = input.toString('utf8');
   if (isRecord(input) && !Buffer.isBuffer(input)) return { tail: input };
   if (!Buffer.isBuffer(input) && typeof input !== 'string') return;
-  if (!input.length || input.length > MAX_FRAME * 2) return;
+  if (!input.length || input.length > MAX_MAP_BYTES) return;
   if (typeof input === 'string') {
     const json = parseJsonRecord(input);
     if (json) return { tail: json };
