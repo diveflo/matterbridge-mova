@@ -126,7 +126,7 @@ export async function discoverAndRegisterDevices(
   let latestMap: RoomTracking | undefined;
 
   function selection(): number[] {
-    return [...rvc.stateOf(MatterbridgeServiceAreaServer).selectedAreas];
+    return [...roomProgress.controllerSelection(rvc.stateOf(MatterbridgeServiceAreaServer).selectedAreas)];
   }
 
   function publishAreas(report: AreaReport | undefined): void {
@@ -201,7 +201,7 @@ export async function discoverAndRegisterDevices(
       // A live report can beat the cloud acknowledgement.
       if (latestStatus && latestStatus !== beforeStart) {
         const { status, run, op, error } = latestStatus;
-        publishAreas(roomProgress.update(status, run, op, error !== null, targetAreas) ?? pending);
+        publishAreas({ ...pending, ...roomProgress.update(status, run, op, error !== null, targetAreas) });
       } else {
         publishAreas(pending);
         battery.state.batChargeState = BatChargeState.IsNotCharging;
@@ -308,7 +308,7 @@ export async function discoverAndRegisterDevices(
     const supportedAreas = serviceAreas(newRooms);
     const ids = supportedAreas.map((area) => area.areaId);
     const previous = rvc.stateOf(MatterbridgeServiceAreaServer);
-    if (previous.selectedAreas.some((id) => !ids.includes(id))) invalidSelection = true;
+    if (roomProgress.controllerSelection(previous.selectedAreas).some((id) => !ids.includes(id))) invalidSelection = true;
     roomProgress.updateRooms(ids);
     const report = tracking && roomProgress.observeMap(tracking);
     // Avoid replaying an old position or progress list over a pending status
@@ -332,6 +332,7 @@ export async function discoverAndRegisterDevices(
     await platform.registerDevice(rvc);
     // This event fires for successful SelectAreas only, including an explicit clear.
     rvc.subscribeCommand(MatterbridgeServiceAreaServer, 'selectAreas', () => {
+      roomProgress.selectionChanged();
       invalidSelection = false;
     });
     log.info(`Registered ${device.name} as Matter RVC device with full cluster support`);
