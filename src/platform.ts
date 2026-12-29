@@ -6,6 +6,8 @@
  * @license Apache-2.0
  */
 
+import { isDeepStrictEqual } from 'node:util';
+
 import { MatterbridgeDynamicPlatform, type PlatformMatterbridge, PlatformConfig } from 'matterbridge';
 import { AnsiLogger, LogLevel } from 'matterbridge/logger';
 
@@ -64,6 +66,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
   // A null timer means the poll is in flight and must not be duplicated.
   private devicePollingTimers = new Map<string, NodeJS.Timeout | null>();
   private mqttConnected = new Set<string>();
+  private roomSaves = new Map<string, { rooms: RoomInfo[]; done: Promise<void> }>();
   private pendingCommandRefresh = new Set<string>();
   private refreshInterval: number;
   private lastDeviceStatus = new Map<string, DeviceStatus>();
@@ -195,8 +198,10 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     this.pendingCommandRefresh.clear();
     this.lastDeviceStatus.clear();
 
-    // Disconnect from cloud
+    // Cancel downloads before waiting for outstanding room cache writes.
     await this.cloud.disconnect();
+    await Promise.all([...this.roomSaves.values()].map(({ done }) => done));
+    this.roomSaves.clear();
 
     // Unregister devices if configured
     if (this.config.unregisterOnShutdown === true) {
@@ -216,6 +221,8 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
       const cached = await this.context.get<(RoomInfo & { floorId?: number })[]>(key);
       if (cached && Array.isArray(cached) && cached.length > 0) {
         this.log.info(`Loaded ${cached.length} cached rooms from storage for ${did}`);
+        // Avoid writing back a cache read unless the legacy room type needs migrating.
+        if (cached.every((room) => room.floorId === undefined)) this.roomSaves.set(did, { rooms: cached, done: Promise.resolve() });
         // Older versions stored MOVA room types in floorId.
         return cached.map(({ floorId, ...room }) => (floorId === undefined ? room : { ...room, roomType: room.roomType ?? floorId }));
       }
@@ -229,16 +236,24 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
    * Save rooms to persistent storage.
    */
   private async saveCachedRooms(did: string, rooms: RoomInfo[]): Promise<void> {
-    try {
-      if (!this.context || rooms.length === 0) {
-        return;
-      }
-      const key = STORAGE_KEYS.rooms(did);
-      await this.context.set(key, rooms);
-      this.log.info(`Saved ${rooms.length} rooms to storage for ${did}`);
-    } catch (error) {
+    const context = this.context;
+    if (!context || !rooms.length) return;
+    const previous = this.roomSaves.get(did);
+    if (previous && isDeepStrictEqual(previous.rooms, rooms)) return previous.done;
+
+    // Serialize different lists so a slow older write cannot replace a rename.
+    const snapshot = rooms.map((room) => ({ ...room }));
+    const write = async () => {
+      if (previous) await previous.done;
+      await context.set(STORAGE_KEYS.rooms(did), snapshot);
+      this.log.info(`Saved ${snapshot.length} rooms to storage for ${did}`);
+    };
+    const done = write().catch((error) => {
+      if (this.roomSaves.get(did)?.rooms === snapshot) this.roomSaves.delete(did);
       this.log.debug(`Failed to save cached rooms: ${error}`);
-    }
+    });
+    this.roomSaves.set(did, { rooms: snapshot, done });
+    return done;
   }
 
   /**

@@ -259,6 +259,40 @@ describe('MOVA platform lifecycle', () => {
     expect(mocks.discoverAndRegisterDevices).toHaveBeenCalledWith(platform, cloud, cloudDevice, [{ ...cachedRooms[0], roomType: 8 }], null);
   });
 
+  it('skips matching cache writes, preserves changes in order and retries failed saves', async () => {
+    const { platform } = createPlatform();
+    const old = [{ id: 11, name: 'Kitchen', roomType: 4 }];
+    const renamed = [{ ...old[0], name: 'Office' }];
+    const changed = [{ ...renamed[0], roomType: 12 }];
+    let finish!: () => void;
+    const set = vi.fn().mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    (platform as any).context = { set, get: vi.fn(async () => old) };
+    const save = (rooms: RoomInfo[], did = 'a') => (platform as any).saveCachedRooms(did, rooms);
+    const pending = [save(old), save([{ ...old[0] }]), save(renamed), save(changed)];
+    expect(set).toHaveBeenCalledOnce();
+    finish();
+    await Promise.all(pending);
+    await save(changed);
+    expect(set.mock.calls).toEqual([
+      ['rooms_a', old],
+      ['rooms_a', renamed],
+      ['rooms_a', changed],
+    ]);
+    await (platform as any).loadCachedRooms('b');
+    await save(old, 'b');
+    expect(set).toHaveBeenCalledTimes(3);
+    set.mockRejectedValueOnce(new Error('temporary'));
+    await save(changed, 'b');
+    await save(changed, 'b');
+    expect(set).toHaveBeenCalledTimes(5);
+    expect(set).toHaveBeenLastCalledWith('rooms_b', changed);
+    await platform.onShutdown();
+  });
+
   it('tolerates missing and failing persistent room storage', async () => {
     const { platform, log } = createPlatform();
     const storedRooms: RoomInfo[] = [{ id: 11, name: 'Kitchen' }];

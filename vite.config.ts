@@ -20,6 +20,7 @@ export default defineConfig({
         'src/cleaningResult.ts',
         'src/constants.ts',
         'src/mapParser.ts',
+        'src/mapStorage.ts',
         'src/miot.ts',
         'src/mqttConnection.ts',
         'src/mova.ts',

@@ -47,6 +47,7 @@ import {
 } from './constants.js';
 import { parseRoomCleaningResult } from './cleaningResult.js';
 import { startMqttConnection } from './mqttConnection.js';
+import { MAP_METHODS, MapDownloads, type MapMethod, readMapBody } from './mapStorage.js';
 import { MovaMapReader } from './mapParser.js';
 import { checkDeviceReply, mergeStatus } from './miot.js';
 
@@ -62,6 +63,8 @@ const RETRY_CONFIG = {
   baseDelayMs: 1000,
   maxDelayMs: 10000,
 };
+
+const MAP_ENDPOINTS = new Set([MOVA_GET_DEVICE_DATA_ENDPOINT, MOVA_OSS_DOWNLOAD_ENDPOINT, MOVA_DOWNLOAD_ENDPOINT]);
 
 // Status codes that should trigger a retry
 const RETRYABLE_STATUS_CODES = new Set([408, 429, 500, 502, 503, 504]);
@@ -318,6 +321,11 @@ export class MovaCloudProtocol {
           this.log.error(`Cloud ${operation} failed with HTTP ${response.status}`);
           return null;
         }
+        if (MAP_ENDPOINTS.has(endpoint)) {
+          const data = await readMapBody(response);
+          if (!data || signal.aborted) return null;
+          return JSON.parse(data.toString('utf8')) as T;
+        }
         const result = (await response.json()) as T;
         return signal.aborted ? null : result;
       } catch (error) {
@@ -520,10 +528,12 @@ export class MovaCloudProtocol {
     return false;
   }
 
+  private mapDownloads = new MapDownloads();
+  private preferredMapMethod = new Map<string, MapMethod>();
   private mapReaders = new Map<string, MovaMapReader>();
   private lastRoomLog = new Map<string, string>();
 
-  private acceptMap(did: string, value: unknown, source: string, receivedAt?: number): boolean {
+  private acceptMap(did: string, value: unknown, source: string, receivedAt?: number): boolean | 'stale' {
     let reader = this.mapReaders.get(did);
     if (!reader) {
       reader = new MovaMapReader();
@@ -531,7 +541,7 @@ export class MovaCloudProtocol {
     }
     const result = reader.read(value, receivedAt);
     if (!result) return false;
-    if (result.stale) return true; // Already superseded. No download fallback needed.
+    if (result.stale) return 'stale'; // Already superseded. No download fallback needed.
     const { rooms, tracking } = result;
     if (rooms.length) this.cachedRooms.set(did, rooms);
     if (!rooms.length && !tracking) return false;
@@ -548,135 +558,46 @@ export class MovaCloudProtocol {
     return true;
   }
 
-  /**
-   * Fetch map data from cloud storage using the object path.
-   * Called when MQTT notifies us of a new map at siid=6 piid=3.
-   * Tries multiple approaches: device data API, then file download.
-   *
-   * @param did
-   * @param objectPath
-   * @param receivedAt - MQTT notification time. Omitted during initial room discovery.
-   * @param signal - Deadline shared by all lookup and download fallbacks.
-   */
+  // Learn the working lookup method per vacuum, never a signed URL or map contents.
   private async fetchMapFromCloudStorage(did: string, objectPath: string, receivedAt?: number, signal = this.requestSignal()): Promise<void> {
-    try {
-      this.log.info(`Fetching map data from cloud storage: ${objectPath}`);
+    const preferred = this.preferredMapMethod.get(did);
+    const methods = preferred === undefined ? MAP_METHODS : [preferred, ...MAP_METHODS.filter((method) => method !== preferred)];
+    const model = this.deviceModels.get(did);
+    this.log.info(`Fetching map data from cloud storage: ${objectPath}`);
 
-      // Method 1: Try getDeviceData endpoint with specific map keys
-      const mapKeys = [`${objectPath}/map`, `${objectPath}/seg_inf`, `${objectPath}`];
-
-      interface DeviceDataResponse {
-        code: number;
-        msg?: string;
-        data?: string | Record<string, string>;
-      }
-
-      for (const key of mapKeys) {
-        const response = await this.apiCall<DeviceDataResponse>(
-          MOVA_GET_DEVICE_DATA_ENDPOINT,
-          'read',
-          {
-            did,
-            model: [key],
-          },
-          signal,
-        );
+    for (const method of methods) {
+      if (signal.aborted) return;
+      const file = method === 'OSS' || method === 'Download';
+      if (file && !model) continue;
+      const endpoint = file ? (method === 'OSS' ? MOVA_OSS_DOWNLOAD_ENDPOINT : MOVA_DOWNLOAD_ENDPOINT) : MOVA_GET_DEVICE_DATA_ENDPOINT;
+      const body = file ? { did, filename: objectPath, model } : { did, model: [objectPath + method] };
+      const response = await this.apiCall<{ code: number; data?: string | Record<string, string> }>(endpoint, 'read', body, signal);
+      if (signal.aborted) return;
+      if (response?.code !== 0 || !response.data) continue;
+      const values = typeof response.data === 'string' ? [response.data] : Object.values(response.data);
+      for (const value of values) {
         if (signal.aborted) return;
-
-        if (response?.code === 0 && response.data) {
-          const values = typeof response.data === 'string' ? [response.data] : Object.values(response.data);
-          for (const value of values) {
-            if (this.acceptMap(did, value, 'Device data', receivedAt)) return;
+        let payload: unknown = value;
+        if (file) {
+          if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) continue;
+          try {
+            payload = await readMapBody(await fetch(value, { signal }));
+          } catch {
+            continue;
           }
+          if (signal.aborted) return;
+          if (!payload) continue;
+        }
+        const accepted = this.acceptMap(did, payload, file ? method : 'Device data', receivedAt);
+        if (accepted === 'stale') return;
+        if (accepted) {
+          this.preferredMapMethod.set(did, method);
+          return;
         }
       }
-
-      // Method 2: Try file download endpoint
-      const deviceModel = this.deviceModels.get(did);
-      if (!deviceModel) {
-        this.log.debug('No device model stored, cannot fetch from cloud storage');
-        return;
-      }
-
-      interface FileUrlResponse {
-        code: number;
-        msg?: string;
-        data?: string | Record<string, string>; // Can be URL string or map of key -> URL
-      }
-
-      // Helper to download and parse map from URL
-      const tryDownloadMap = async (url: string, source: string): Promise<boolean> => {
-        try {
-          if (signal.aborted) return false;
-          const mapResponse = await fetch(url, { signal });
-          if (!mapResponse.ok) {
-            await mapResponse.body?.cancel();
-            return false;
-          }
-          // Read the same response once for text, base64 and binary formats.
-          const data = Buffer.from(await mapResponse.arrayBuffer());
-          return !signal.aborted && this.acceptMap(did, data, source, receivedAt);
-        } catch {
-          return false;
-        }
-      };
-
-      const ossResponse = await this.apiCall<FileUrlResponse>(
-        MOVA_OSS_DOWNLOAD_ENDPOINT,
-        'read',
-        {
-          did,
-          filename: objectPath,
-          model: deviceModel,
-        },
-        signal,
-      );
-      if (signal.aborted) return;
-
-      if (ossResponse?.code === 0 && ossResponse.data) {
-        // Handle both string URL and object with URLs
-        if (typeof ossResponse.data === 'string' && ossResponse.data.startsWith('http')) {
-          if (await tryDownloadMap(ossResponse.data, 'OSS')) return;
-        } else if (typeof ossResponse.data === 'object') {
-          for (const url of Object.values(ossResponse.data)) {
-            if (url && typeof url === 'string' && url.startsWith('http')) {
-              if (await tryDownloadMap(url, 'OSS')) return;
-            }
-          }
-        }
-      }
-
-      // Try regular getDownloadUrl as fallback
-      const fileResponse = await this.apiCall<FileUrlResponse>(
-        MOVA_DOWNLOAD_ENDPOINT,
-        'read',
-        {
-          did,
-          filename: objectPath,
-          model: deviceModel,
-        },
-        signal,
-      );
-      if (signal.aborted) return;
-
-      if (fileResponse?.code === 0 && fileResponse.data) {
-        // Handle both string URL and object with URLs
-        if (typeof fileResponse.data === 'string' && fileResponse.data.startsWith('http')) {
-          if (await tryDownloadMap(fileResponse.data, 'Download')) return;
-        } else if (typeof fileResponse.data === 'object') {
-          for (const url of Object.values(fileResponse.data)) {
-            if (url && typeof url === 'string' && url.startsWith('http')) {
-              if (await tryDownloadMap(url, 'Download')) return;
-            }
-          }
-        }
-      }
-
-      if (receivedAt !== undefined) this.log.info('Room tracking (download): no decodable room or map data');
-      else this.log.debug('No room data found in cloud storage');
-    } catch (error) {
-      this.log.debug(`Failed to fetch map from cloud storage: ${error}`);
     }
+    if (receivedAt !== undefined) this.log.info('Room tracking (download): no decodable room or map data');
+    else this.log.debug('No room data found in cloud storage');
   }
 
   /**
@@ -818,12 +739,16 @@ export class MovaCloudProtocol {
 
         // Check for map storage path notification (siid: 6, piid: 3)
         // Value is a cloud storage path like "ali_dreame/OU338468/2045332002/1"
-        const mapPathProp = props.find((p) => p.siid === 6 && p.piid === 3);
+        const mapPathProp = props.findLast((p) => p.siid === 6 && p.piid === 3 && typeof p.value === 'string' && p.value.length > 0);
         if (mapPathProp?.value && typeof mapPathProp.value === 'string') {
           this.log.info(`Received map storage path: ${mapPathProp.value}`);
-          // Fetch map data from cloud storage in background
-          this.fetchMapFromCloudStorage(did, mapPathProp.value, Date.now(), AbortSignal.any([signal, this.requestSignal()])).catch((err) => {
-            this.log.debug(`Failed to fetch map from cloud storage: ${err}`);
+          const notice = { path: mapPathProp.value, receivedAt: Date.now(), signal };
+          void this.mapDownloads.enqueue(did, notice, async (next) => {
+            try {
+              await this.fetchMapFromCloudStorage(did, next.path, next.receivedAt, AbortSignal.any([next.signal, this.requestSignal()]));
+            } catch (error) {
+              this.log.debug(`Failed to fetch map from cloud storage: ${error}`);
+            }
           });
         }
       }
@@ -1271,6 +1196,8 @@ export class MovaCloudProtocol {
     this.cachedStatus.clear();
     this.cachedRooms.clear();
     this.mapReaders.clear();
+    this.mapDownloads.clear();
+    this.preferredMapMethod.clear();
     this.deviceModels.clear();
     this.deviceOwnerIds.clear();
     this.deviceBindDomains.clear();

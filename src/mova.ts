@@ -129,10 +129,32 @@ export async function discoverAndRegisterDevices(
     return [...roomProgress.controllerSelection(rvc.stateOf(MatterbridgeServiceAreaServer).selectedAreas)];
   }
 
-  function publishAreas(report: AreaReport | undefined): void {
+  type AreaPatch = Partial<AreaReport> & { supportedAreas?: ReturnType<typeof serviceAreas> };
+  // An MQTT packet can publish status and map changes before the first write commits.
+  // Compare against in-flight changes, then use the real endpoint again (controllers can edit it).
+  let pendingAreas: AreaPatch | undefined;
+  function areaState() {
+    const { selectedAreas, supportedAreas, progress, currentArea } = rvc.stateOf(MatterbridgeServiceAreaServer);
+    return { selectedAreas, supportedAreas, progress, currentArea, ...pendingAreas };
+  }
+
+  function publishAreas(report: AreaPatch | undefined): void {
     if (!report) return;
-    log.debug(`ServiceArea for ${device.name}: ${JSON.stringify(report)}`);
-    rvc.setStateOf(MatterbridgeServiceAreaServer, report).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
+    const current = areaState();
+    // These are ordered Matter lists of fields with fixed schemas. Ignore the
+    // prototypes and optional undefined fields added by the endpoint.
+    const fields = Object.entries(report).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(current[key as keyof AreaPatch]));
+    if (!fields.length) return;
+    const changes: AreaPatch = Object.fromEntries(fields);
+    const pending = { ...pendingAreas, ...changes };
+    pendingAreas = pending;
+    log.debug(`ServiceArea for ${device.name}: ${JSON.stringify({ ...changes, supportedAreas: changes.supportedAreas?.length })}`);
+    void rvc
+      .setStateOf(MatterbridgeServiceAreaServer, changes)
+      .catch((error) => log.error(`Failed to update ServiceArea: ${error}`))
+      .finally(() => {
+        if (pendingAreas === pending) pendingAreas = undefined;
+      });
   }
 
   async function send(description: string, command: () => Promise<boolean>): Promise<boolean> {
@@ -307,7 +329,7 @@ export async function discoverAndRegisterDevices(
 
     const supportedAreas = serviceAreas(newRooms);
     const ids = supportedAreas.map((area) => area.areaId);
-    const previous = rvc.stateOf(MatterbridgeServiceAreaServer);
+    const previous = areaState();
     if (roomProgress.controllerSelection(previous.selectedAreas).some((id) => !ids.includes(id))) invalidSelection = true;
     roomProgress.updateRooms(ids);
     const report = tracking && roomProgress.observeMap(tracking);
@@ -321,7 +343,7 @@ export async function discoverAndRegisterDevices(
           progress: previous.progress.filter(({ areaId }) => ids.includes(areaId)),
         }
       : undefined;
-    rvc.setStateOf(MatterbridgeServiceAreaServer, { supportedAreas, ...filtered, ...report }).catch((error) => log.error(`Failed to update ServiceArea: ${error}`));
+    publishAreas({ supportedAreas, ...filtered, ...report });
   }
 
   // ============================================================================

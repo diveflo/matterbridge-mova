@@ -921,11 +921,67 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('logs failed progress writes without rejecting a successful command', async () => {
-    const { endpoint, log, refreshAfterCommand, run } = await createRegisteredVacuum();
+    const { endpoint, log, refreshAfterCommand, run } = await createRegisteredVacuum({ initialStatus: status({ currentArea: 11 }) });
+    // Start clears a real location, so there is a progress write to fail.
     vi.spyOn(endpoint, 'setStateOf').mockRejectedValueOnce(new Error('endpoint offline'));
     await run(2);
     expect(log.error).toHaveBeenCalledWith('Failed to update ServiceArea: Error: endpoint offline');
     expect(refreshAfterCommand).toHaveBeenCalledOnce();
+  });
+
+  it('skips unchanged Matter lists while processing repeated maps and real progress changes', async () => {
+    const { registered, endpoint, areas } = await createRegisteredVacuum();
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    const write = vi.spyOn(endpoint, 'setStateOf');
+    const sample = { currentArea: 11, pending: [11, 12], receivedAt: Date.now() };
+    registered.updateRooms(rooms, sample);
+    registered.updateRooms(
+      rooms.map((room) => ({ ...room })),
+      sample,
+    );
+    await vi.waitFor(() => expect(areas().currentArea).toBe(11));
+    registered.updateRooms(rooms, { ...sample, receivedAt: Date.now() });
+    expect(write).toHaveBeenCalledOnce();
+    expect(write.mock.calls[0][1]).not.toHaveProperty('supportedAreas');
+    registered.updateRooms(rooms, { ...sample, currentArea: 12, completed: [11], pending: [12] });
+    await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 12, progress: [{ status: 3 }, { status: 1 }] }));
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(Object.keys(write.mock.calls[1][1]).sort()).toEqual(['currentArea', 'progress']);
+    const renamed = [{ ...rooms[0], name: 'New kitchen' }, rooms[1]];
+    registered.updateRooms(renamed);
+    await vi.waitFor(() => expect(areas().supportedAreas[0].areaInfo.locationInfo?.locationName).toBe('New kitchen'));
+    expect(Object.keys(write.mock.calls[2][1])).toEqual(['supportedAreas']);
+    registered.updateRooms(renamed);
+    expect(write).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps rapid reversals and corrects a changed endpoint on the next equal sample', async () => {
+    const { registered, endpoint, areas } = await createRegisteredVacuum();
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    const sample = (currentArea: number) => registered.updateRooms([], { receivedAt: Date.now(), currentArea, pending: [11, 12] });
+    sample(11);
+    await vi.waitFor(() => expect(areas().currentArea).toBe(11));
+    const write = vi.spyOn(endpoint, 'setStateOf');
+    sample(12);
+    sample(11);
+    expect(write).toHaveBeenCalledTimes(2);
+    await Promise.all(write.mock.results.map((result) => result.value));
+    expect(areas().currentArea).toBe(11);
+    await endpoint.setStateOf(Areas, { currentArea: null });
+    sample(11);
+    await vi.waitFor(() => expect(areas().currentArea).toBe(11));
+    expect(write).toHaveBeenLastCalledWith(Areas, { currentArea: 11 });
+  });
+
+  it('retries the next matching map after a rejected Matter write', async () => {
+    const { registered, endpoint, areas } = await createRegisteredVacuum();
+    const write = vi.spyOn(endpoint, 'setStateOf').mockRejectedValueOnce(new Error('temporary'));
+    const renamed = [{ ...rooms[0], name: 'New kitchen' }, rooms[1]];
+    registered.updateRooms(renamed);
+    await new Promise((resolve) => setImmediate(resolve));
+    registered.updateRooms(renamed);
+    await vi.waitFor(() => expect(areas().supportedAreas[0].areaInfo.locationInfo?.locationName).toBe('New kitchen'));
+    expect(write).toHaveBeenCalledTimes(2);
   });
 
   it('updates rooms while preserving still-valid user selections', async () => {
