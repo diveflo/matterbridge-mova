@@ -14,7 +14,7 @@ import { AnsiLogger, LogLevel } from 'matterbridge/logger';
 import { MovaCloudProtocol } from './movaCloud.js';
 import { discoverAndRegisterDevices, type MovaVacuumDevice } from './mova.js';
 import type { MovaCountry, MovaDevice, DeviceStatus, RoomInfo } from './types.js';
-import { MovaState } from './types.js';
+import { MovaState, MovaStatus } from './types.js';
 
 const MOVA_COUNTRIES = new Set<MovaCountry>(['cn', 'eu', 'us', 'sg', 'ru']);
 
@@ -161,13 +161,20 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
 
       const cloudDevice = this.cloudDevices.get(did);
       if (cloudDevice) {
+        // Discovery already read the status. Later subscriptions can miss changes
+        // during an outage, including when the initial subscription failed.
+        let initialAttempt = true;
         const connected = await this.cloud.connectMqtt(cloudDevice, (ready) => {
           if (this.pollingStopped || this.mqttConnected.has(did) === ready) return;
-          if (ready) this.mqttConnected.add(did);
-          else this.mqttConnected.delete(did);
+          if (ready) {
+            this.mqttConnected.add(did);
+            // Share the post-command refresh queue so concurrent requests collapse into one read.
+            if (!initialAttempt) this.pendingCommandRefresh.add(did);
+          } else this.mqttConnected.delete(did);
           this.log.info(`MQTT ${ready ? 'connected' : 'disconnected'} for ${device.name}, polling every ${this.pollInterval(did)}s`);
           this.scheduleDevicePoll(did);
         });
+        initialAttempt = false;
         if (!connected) this.log.info(`Using cloud polling for ${device.name}`);
       }
     }
@@ -346,9 +353,21 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     }, this.refreshInterval * 1000);
   }
 
+  private isActive(did: string): boolean {
+    const report = this.lastDeviceStatus.get(did);
+    if (!report) return false;
+    if (this.cloudDevices.get(did)?.model === 'mova.vacuum.r5769a') {
+      // On the S70, state 1 persists through room cleaning and the start of
+      // the return trip. State 13 also occurs while asleep at the dock.
+      if (report.status === MovaStatus.SegmentCleaning || report.status === MovaStatus.Cleaning || report.status === MovaStatus.BackHome) return true;
+      if (report.state === 13 && (report.status === MovaStatus.Sleeping || report.status === MovaStatus.Charging)) return false;
+    }
+    return ACTIVE_STATES.has(report.state);
+  }
+
   private pollInterval(did: string): number {
     if (this.mqttConnected.has(did)) return POLLING_INTERVALS.mqtt;
-    if (ACTIVE_STATES.has(this.lastDeviceStatus.get(did)?.state ?? MovaState.Unknown)) return POLLING_INTERVALS.active;
+    if (this.isActive(did)) return POLLING_INTERVALS.active;
     return Math.max(this.refreshInterval, POLLING_INTERVALS.idle);
   }
 
@@ -415,7 +434,8 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     this.lastDeviceStatus.set(did, status);
     const nextInterval = this.pollInterval(did);
     if (previousInterval !== nextInterval) {
-      this.log.info(`Device ${did} state changed: polling interval now ${nextInterval}s (${ACTIVE_STATES.has(status.state) ? 'active' : 'idle'})`);
+      this.log.info(`Device ${did} state changed: polling interval now ${nextInterval}s (${this.isActive(did) ? 'active' : 'idle'})`);
+      this.scheduleDevicePoll(did);
     }
 
     this.log.debug(`Status update for ${device.name}: state=${status.state}, status=${status.status}, battery=${status.battery}%`);

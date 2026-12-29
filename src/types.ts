@@ -64,13 +64,13 @@ export interface DeviceStatus {
   currentArea?: number | null;
   cleaningTime?: number;
   cleanedArea?: number;
-  // Accessory status
-  waterTankInstalled?: boolean; // Water tank attached
-  mopPadInstalled?: boolean; // Mop pad attached
-  // Dock/base station status
-  dustCollectionStatus?: number; // Auto-empty base status
-  cleanWaterTankStatus?: number; // Clean water tank level/status
-  dirtyWaterTankStatus?: number; // Dirty water tank level/status
+  // Raw readings can be absent on other models or omitted from a partial report.
+  chargingState?: number;
+  taskStatus?: number;
+  cleaningPaused?: number;
+  selfWashBaseStatus?: number;
+  autoEmptyStatus?: number;
+  batteryChargeLevel?: number; // Configured charging limit in percent
 }
 
 // Room types

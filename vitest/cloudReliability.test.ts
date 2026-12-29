@@ -114,16 +114,30 @@ describe('status ordering and partial properties', () => {
 
   it('keeps new activity and fault when a partial poll contains failures or malformed values', async () => {
     const { cloud, fetch, mqtt, publish } = await loggedIn();
-    mqtt(prop(2, 1, 1), prop(4, 1, 18), prop(2, 2, 14), prop(4, 23, 1), prop(4, 4, 2), prop(5, 1, 1));
+    mqtt(prop(2, 1, 1), prop(4, 1, 18), prop(2, 2, 14), prop(4, 23, 1), prop(4, 4, 2), prop(4, 7, 3));
     fetch
       .mockResolvedValueOnce(reply([prop(3, 1, 86), prop(2, 1, 6, -1), prop(4, 1, null), prop(2, 2, 0, -1), prop(4, 23, 999), prop(4, 4, 'bad'), null]))
       .mockResolvedValueOnce(reply([prop(2, 2, 0)], 2));
-    const kept = { state: 1, status: 18, battery: 86, errorCode: 14, cleaningMode: 1, fanSpeed: 2, waterTankInstalled: true };
+    const kept = { state: 1, status: 18, battery: 86, errorCode: 14, cleaningMode: 1, fanSpeed: 2, taskStatus: 3 };
     expect(await cloud.getDeviceProperties(did)).toMatchObject(kept);
     mqtt(prop(2, 2, 0, -1), prop(3, 1, 101), prop(4, 1, 'bad'));
     expect(publish).toHaveBeenCalledOnce();
     expect(await cloud.getDeviceProperties(did)).toMatchObject({ ...kept, errorCode: 0 });
   });
+  it('merges task and dock reports, retaining missing or invalid fields and accepting explicit zeros', async () => {
+    const { cloud, fetch, mqtt, publish } = await loggedIn();
+    mqtt(prop(2, 1, 1), prop(4, 1, 18), prop(4, 7, 3), prop(4, 17, 1), prop(28, 47, 90));
+    mqtt(prop(3, 2, 1), prop(4, 25, 2), prop(15, 5, 1));
+    const previous = { taskStatus: 3, cleaningPaused: 1, chargingState: 1, selfWashBaseStatus: 2, autoEmptyStatus: 1, batteryChargeLevel: 90 };
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining(previous));
+    mqtt(prop(5, 1, 1), prop(5, 2, '12:00'), prop(9, 1, 287), prop(9, 2, 95), prop(9, 3, 1));
+    expect(publish).toHaveBeenCalledTimes(2);
+    fetch.mockResolvedValueOnce(reply([prop(3, 1, 75), prop(4, 7, 0, -1), prop(4, 17, 2), prop(15, 5, -1), prop(28, 47, 101)]));
+    expect(await cloud.getDeviceProperties(did)).toMatchObject({ ...previous, battery: 75 });
+    mqtt(prop(4, 7, 0), prop(4, 17, 0), prop(4, 25, 0), prop(15, 5, 0), prop(28, 47, 0));
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ ...previous, taskStatus: 0, cleaningPaused: 0, selfWashBaseStatus: 0, autoEmptyStatus: 0 }));
+  });
+
   it('ignores empty reads, unrelated map packets and failed properties', async () => {
     const { cloud, fetch, mqtt } = await loggedIn();
     fetch

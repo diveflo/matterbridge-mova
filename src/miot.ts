@@ -62,8 +62,6 @@ export function mergeStatus(did: string, input: unknown, source: 'mqtt' | 'poll'
   const status = read(MIOT_PROPERTIES.deviceStatus);
   const partial = state === undefined && status === undefined;
   if (partial && !cached) return null;
-  const tank = read(MIOT_PROPERTIES.waterTankInstalled, 1);
-  const mop = read(MIOT_PROPERTIES.mopPadInstalled, 1);
   const next: DeviceStatus = {
     ...cached,
     state: state ?? cached?.state ?? MovaState.Unknown,
@@ -73,11 +71,12 @@ export function mergeStatus(did: string, input: unknown, source: 'mqtt' | 'poll'
     waterFlow: read(MIOT_PROPERTIES.waterFlow, MovaWaterFlow.High, MovaWaterFlow.Low) ?? cached?.waterFlow ?? MovaWaterFlow.Medium,
     cleaningMode: read(MIOT_PROPERTIES.cleaningMode, MovaCleaningMode.MoppingAfterSweeping) ?? cached?.cleaningMode,
     errorCode: read(MIOT_PROPERTIES.deviceFault) ?? cached?.errorCode ?? MovaErrorCode.None,
-    waterTankInstalled: tank === undefined ? cached?.waterTankInstalled : tank === 1,
-    mopPadInstalled: mop === undefined ? cached?.mopPadInstalled : mop === 1,
-    dustCollectionStatus: read(MIOT_PROPERTIES.dustCollectionStatus) ?? cached?.dustCollectionStatus,
-    cleanWaterTankStatus: read(MIOT_PROPERTIES.cleanWaterTankStatus) ?? cached?.cleanWaterTankStatus,
-    dirtyWaterTankStatus: read(MIOT_PROPERTIES.dirtyWaterTankStatus) ?? cached?.dirtyWaterTankStatus,
+    chargingState: read(MIOT_PROPERTIES.chargingState) ?? cached?.chargingState,
+    taskStatus: read(MIOT_PROPERTIES.taskStatus) ?? cached?.taskStatus,
+    cleaningPaused: read(MIOT_PROPERTIES.cleaningPaused, 1) ?? cached?.cleaningPaused,
+    selfWashBaseStatus: read(MIOT_PROPERTIES.selfWashBaseStatus) ?? cached?.selfWashBaseStatus,
+    autoEmptyStatus: read(MIOT_PROPERTIES.autoEmptyStatus) ?? cached?.autoEmptyStatus,
+    batteryChargeLevel: read(MIOT_PROPERTIES.batteryChargeLevel, 100, 1) ?? cached?.batteryChargeLevel,
   };
   if (!found || (source === 'mqtt' && partial && cached && (Object.keys(next) as (keyof DeviceStatus)[]).every((key) => next[key] === cached[key]))) return null;
   return next;
