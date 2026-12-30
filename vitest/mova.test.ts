@@ -443,16 +443,201 @@ describe('MOVA robotic vacuum endpoint', () => {
     registered.updateStatus(status({ state: 1, status: 18 }));
     await operate('pause');
     await operate('pause');
-    expect(state()).toMatchObject({ run: 1, op: 2 });
+    expect(state()).toMatchObject({ run: 2, op: 2 });
     cloud.resumeCleaning.mockResolvedValueOnce(false);
     expect((await operate('resume')).commandResponseState.errorStateId).toBe(ErrorState.UnableToStartOrResume);
-    expect(state()).toMatchObject({ run: 1, op: 2 });
+    expect(state()).toMatchObject({ run: 2, op: 2 });
     await operate('resume');
     await operate('resume');
     expect(state()).toMatchObject({ run: 2, op: 1 });
     expect(cloud.pauseCleaning).toHaveBeenCalledTimes(2);
     expect(cloud.resumeCleaning).toHaveBeenCalledTimes(2);
     expect(refreshAfterCommand).toHaveBeenCalledTimes(5);
+  });
+
+  it('stops a paused room job exactly once, including after a rejected Stop', async () => {
+    const { registered, select, run, operate, state, clean, cloud, areas } = await createRegisteredVacuum();
+    await select([12]);
+    await run(2);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    await operate('pause');
+    await registered.updateStatus(status({ state: 3, status: 1 }));
+    expect(state()).toMatchObject({ run: 2, op: 2 });
+    expect((await clean(8)).status).toBe(ModeStatus.InvalidInMode);
+    expect((await run(2)).status).toBe(ModeStatus.Success);
+    expect(cloud.cleanRooms).toHaveBeenCalledOnce();
+    cloud.stopCleaning.mockResolvedValueOnce(false);
+    expect((await run(1)).status).toBe(ModeStatus.GenericFailure);
+    expect(state()).toMatchObject({ run: 2, op: 2 });
+    expect((await run(1)).status).toBe(ModeStatus.Success);
+    expect((await run(1)).status).toBe(ModeStatus.Success);
+    expect(cloud.stopCleaning).toHaveBeenCalledTimes(2);
+    expect(state()).toMatchObject({ run: 1, op: 64 });
+    await vi.waitFor(() => expect(areas().progress[0].status).toBe(2));
+  });
+
+  it('keeps mapping across Pause and Resume, including a paused status report', async () => {
+    const { registered, state, operate } = await createRegisteredVacuum({ initialStatus: status({ state: MovaState.FastMapping, status: MovaStatus.FastMapping }) });
+    await operate('pause');
+    await registered.updateStatus(status({ state: 3, status: 1 }));
+    expect(state()).toMatchObject({ run: 3, op: 2 });
+    await operate('resume');
+    expect(state()).toMatchObject({ run: 3, op: 1 });
+  });
+
+  it('protects the S70 start window without losing Stop or issuing a duplicate Start', async () => {
+    const { registered, select, run, cloud, state, endpoint } = await createRegisteredVacuum();
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    await select([12]);
+    await run(2);
+    for (const ms of [398, 823]) {
+      clock.mockReturnValue(start + ms);
+      await registered.updateStatus(status({ state: 13, status: 6 }));
+      expect(state()).toMatchObject({ run: 2, op: 1 });
+      expect(endpoint.getAttribute('PowerSource', 'batChargeState')).toBe(3);
+    }
+    await run(2);
+    expect(cloud.cleanRooms).toHaveBeenCalledOnce();
+    await run(1);
+    expect(cloud.stopCleaning).toHaveBeenCalledOnce();
+    expect(registered.startConfirmationDeadline).toBeUndefined();
+    await registered.updateStatus(status({ state: 13, status: 6 }));
+    expect(state()).toMatchObject({ run: 1, op: 65 });
+  });
+
+  it('ignores a dock report racing the Start acknowledgement and confirms the first cleaning report', async () => {
+    const { registered, run, state, cloud, endpoint } = await createRegisteredVacuum();
+    let pending!: Promise<void>;
+    cloud.startCleaning.mockImplementationOnce(async () => {
+      pending = registered.updateStatus(status({ state: 13, status: 6 }));
+      return true;
+    });
+    await run(2);
+    await pending;
+    expect(state()).toMatchObject({ run: 2, op: 1 });
+    expect(endpoint.getAttribute('PowerSource', 'batChargeState')).toBe(3);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    expect(registered.startConfirmationDeadline).toBeUndefined();
+    await registered.updateStatus(status({ state: 6, status: 6 }));
+    expect(state()).toMatchObject({ run: 1, op: 65 });
+  });
+
+  it('does not complete a new cycle when both dock and cleaning reports race the Start acknowledgement', async () => {
+    const { registered, run, cloud, endpoint, state } = await createRegisteredVacuum();
+    const completed = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completed);
+    const pending: Promise<void>[] = [];
+    cloud.startCleaning.mockImplementationOnce(async () => {
+      pending.push(registered.updateStatus(status({ state: 13, status: 6 })));
+      pending.push(registered.updateStatus(status({ state: 1, status: 18 })));
+      return true;
+    });
+    await run(2);
+    await Promise.all(pending);
+    expect(registered.startConfirmationDeadline).toBeUndefined();
+    expect(state()).toMatchObject({ run: 2, op: 1 });
+    expect(completed).not.toHaveBeenCalled();
+    await registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.SegmentCleaning }));
+    expect(state()).toMatchObject({ run: 1, op: 64 });
+    expect(completed).toHaveBeenCalledOnce();
+  });
+
+  it('ends an unconfirmed start on a fresh idle report at the deadline and permits another Start', async () => {
+    const { registered, run, state, select, cloud, areas, endpoint } = await createRegisteredVacuum();
+    const completed = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completed);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    await select([12]);
+    await run(2);
+    expect(registered.startConfirmationDeadline).toBe(start + 15_000);
+    clock.mockReturnValue(start + 15_000);
+    await registered.updateStatus(status());
+    expect(state()).toMatchObject({ run: 1, op: 65 });
+    expect(completed.mock.calls[0][0].completionErrorCode).toBe(ErrorState.UnableToStartOrResume);
+    await vi.waitFor(() => expect(areas().progress[0].status).toBe(2));
+    await run(2);
+    expect(cloud.cleanRooms).toHaveBeenCalledTimes(2);
+  });
+
+  it('times an app-initiated cycle across pauses and completes exactly once before the next start', async () => {
+    const { registered, run, endpoint, state } = await createRegisteredVacuum();
+    const completed = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completed);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const cleaning = status({ state: 1, status: 18 });
+    await registered.updateStatus(cleaning);
+    clock.mockReturnValue(start + 5_000);
+    await registered.updateStatus(status({ state: 3, status: 1 }));
+    expect(state()).toMatchObject({ run: 2, op: 2 });
+    clock.mockReturnValue(start + 8_000);
+    await registered.updateStatus(status({ state: 3, status: 1 }));
+    clock.mockReturnValue(start + 10_000);
+    await registered.updateStatus(cleaning);
+    clock.mockReturnValue(start + 120_000);
+    await registered.updateStatus(status({ state: 1, status: 3 }));
+    await registered.updateStatus(status({ state: 5, status: 3 }));
+    await registered.updateStatus(status());
+    expect(completed).toHaveBeenCalledOnce();
+    expect(completed.mock.calls[0][0]).toMatchObject({ completionErrorCode: 0, totalOperationalTime: 120, pausedTime: 5 });
+    clock.mockReturnValue(start + 3_720_000);
+    await run(2);
+    clock.mockReturnValue(start + 3_730_000);
+    await run(1);
+    expect(completed).toHaveBeenCalledTimes(2);
+    expect(completed.mock.calls[1][0]).toMatchObject({ totalOperationalTime: 10, pausedTime: 0 });
+  });
+
+  it('counts only time spent paused and emits a terminal fault once', async () => {
+    const { registered, endpoint } = await createRegisteredVacuum();
+    const completed = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completed);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    clock.mockReturnValue(start + 5_000);
+    await registered.updateStatus(status({ state: 3, status: 1 }));
+    clock.mockReturnValue(start + 7_000);
+    await registered.updateStatus(status({ state: 6, status: 6, cleaningPaused: 1 }));
+    clock.mockReturnValue(start + 20_000);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    clock.mockReturnValue(start + 25_000);
+    const fault = status({ state: MovaState.Error, status: MovaStatus.Error, errorCode: MovaErrorCode.MainBrushJammed });
+    await registered.updateStatus(fault);
+    await registered.updateStatus(fault);
+    await registered.updateStatus(status());
+    expect(completed).toHaveBeenCalledOnce();
+    expect(completed.mock.calls[0][0]).toMatchObject({ completionErrorCode: RvcOperationalState.Stuck, totalOperationalTime: 25, pausedTime: 2 });
+  });
+
+  it('keeps completed rooms through a wash, paused recharge and recoverable error', async () => {
+    const { registered, run, select, endpoint, areas, state, cloud } = await createRegisteredVacuum();
+    const completed = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completed);
+    await select([11, 12]);
+    await run(2);
+    const cleaning = status({ state: 1, status: 18 });
+    await registered.updateStatus(cleaning);
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 12, completed: [11], pending: [12] });
+    for (const sample of [
+      status({ state: MovaState.Washing, status: MovaStatus.Washing }),
+      status({ state: 5, status: 3, cleaningPaused: 1 }),
+      status({ state: 6, status: 6, cleaningPaused: 1 }),
+      status({ state: 4, status: 12, cleaningPaused: 1, errorCode: MovaErrorCode.MainBrushJammed }),
+    ]) {
+      await registered.updateStatus(sample);
+      expect(state().run).toBe(2);
+      expect(completed).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(areas().progress.map((entry) => entry.status)).toEqual([3, 0]));
+    }
+    await registered.updateStatus({ ...cleaning, currentArea: 12, cleaningPaused: 0 });
+    await vi.waitFor(() => expect(areas().progress.map((entry) => entry.status)).toEqual([3, 1]));
+    expect(cloud.startCleaning).toHaveBeenCalledOnce();
+    await registered.updateStatus(status({ state: 5, status: 3, cleaningPaused: 0 }));
+    expect(completed).toHaveBeenCalledOnce();
+    expect(state()).toMatchObject({ run: 1, op: 64 });
   });
 
   it('identifies and refreshes the robot', async () => {
@@ -911,13 +1096,19 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('does not attach a stale single-room request to an external clean', async () => {
-    const { registered, run, select, areas } = await createRegisteredVacuum();
+    const { registered, run, select, areas, endpoint } = await createRegisteredVacuum();
+    const completed = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completed);
     const now = vi.spyOn(Date, 'now').mockReturnValue(0);
     await select([11]);
     await run(2);
     now.mockReturnValue(180_000);
     await registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null, progress: [] }));
+    expect(completed.mock.calls[0][0].completionErrorCode).toBe(ErrorState.UnableToStartOrResume);
+    now.mockReturnValue(190_000);
+    await registered.updateStatus(status());
+    expect(completed.mock.calls[1][0]).toMatchObject({ completionErrorCode: 0, totalOperationalTime: 10 });
   });
 
   it('logs failed progress writes without rejecting a successful command', async () => {

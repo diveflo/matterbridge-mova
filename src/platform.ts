@@ -385,7 +385,12 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     if (existingTimer === null) return; // The running poll will schedule the next one.
     if (existingTimer) clearTimeout(existingTimer);
 
-    const intervalSeconds = this.pendingCommandRefresh.has(did) ? 0 : this.pollInterval(did);
+    // Reuse the one device timer. If the immediate read still reports the old
+    // dock state, check once at the deadline instead of waiting 15 minutes.
+    const deadline = this.devices.get(did)?.startConfirmationDeadline;
+    const remaining = deadline === undefined ? 0 : deadline - Date.now();
+    const intervalMs = this.pendingCommandRefresh.has(did) ? 0 : this.pollInterval(did) * 1000;
+    const delay = remaining > 0 ? Math.min(remaining, intervalMs) : intervalMs;
     const timer = setTimeout(async () => {
       if (this.pollingStopped) return;
       this.devicePollingTimers.set(did, null);
@@ -411,7 +416,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
         this.devicePollingTimers.delete(did);
         this.scheduleDevicePoll(did);
       }
-    }, intervalSeconds * 1000);
+    }, delay);
 
     this.devicePollingTimers.set(did, timer);
   }
@@ -431,16 +436,17 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     }
 
     const previousInterval = this.pollInterval(did);
+    const deadline = device.startConfirmationDeadline;
     this.lastDeviceStatus.set(did, status);
     const nextInterval = this.pollInterval(did);
     if (previousInterval !== nextInterval) {
       this.log.info(`Device ${did} state changed: polling interval now ${nextInterval}s (${this.isActive(did) ? 'active' : 'idle'})`);
-      this.scheduleDevicePoll(did);
     }
 
     this.log.debug(`Status update for ${device.name}: state=${status.state}, status=${status.status}, battery=${status.battery}%`);
 
     // Update Matter device attributes
-    device.updateStatus(status);
+    void device.updateStatus(status);
+    if (previousInterval !== nextInterval || deadline !== device.startConfirmationDeadline) this.scheduleDevicePoll(did);
   }
 }
