@@ -46,7 +46,7 @@ it.each(['map', 'completed', 'interrupted', 'combined', 'refresh'])('tracks two 
     // At departure the S70 briefly reports a charging state with an active status.
     publish({ siid: 3, piid: 1, value: 85 }, { siid: 2, piid: 1, value: 6 }, { siid: 4, piid: 1, value: 18 });
     await vi.waitFor(() => expect(rvc.getAttribute('PowerSource', 'batChargeState')).toBe(3));
-    // The S70 reports state=1 throughout a segment job, despite actively cleaning.
+    // The S70 reports sweeping (2.1=1) during a room clean (4.1=18).
     activity(1, 18);
     clock.mockReturnValue(startedAt + 60_000);
     const first = frame({ tail: { rism: savedMap, combinenotcleanedarea: [[3], [2]] } });

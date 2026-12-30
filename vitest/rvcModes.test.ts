@@ -1,18 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  RvcRunModeValue,
   configuredSuctionLevel,
   configuredVacuumAndMopMode,
   defaultRvcCleanMode,
-  getRunModeFromMova,
   movaToRvcCleanMode,
   operationalStateName,
   runModeName,
   rvcToMovaCleanMode,
   rvcToMovaFanSpeed,
 } from '../src/rvcModes.js';
-import { MovaCleaningMode, MovaFanSpeed, MovaState, MovaStatus } from '../src/types.js';
+import { MovaCleaningMode, MovaFanSpeed } from '../src/types.js';
 
 describe('Matter RVC mode conversions', () => {
   it('applies safe configuration defaults', () => {
@@ -33,11 +31,7 @@ describe('Matter RVC mode conversions', () => {
     expect(rvcToMovaFanSpeed(99, MovaFanSpeed.Intense)).toBe(MovaFanSpeed.Intense);
   });
 
-  it('maps run modes in priority order and labels unknown values safely', () => {
-    expect(getRunModeFromMova(MovaState.Cleaning, MovaStatus.Charging)).toBe(RvcRunModeValue.Cleaning);
-    expect(getRunModeFromMova(MovaState.ManualCleaning, MovaStatus.Charging)).toBe(RvcRunModeValue.Idle);
-    expect(getRunModeFromMova(MovaState.FastMapping, MovaStatus.Unknown)).toBe(RvcRunModeValue.Mapping);
-    expect(getRunModeFromMova(MovaState.Unknown, MovaStatus.Unknown)).toBe(RvcRunModeValue.Idle);
+  it('labels unknown values safely', () => {
     expect(operationalStateName(999)).toBe('Unknown(999)');
     expect(runModeName(999)).toBe('Unknown(999)');
   });

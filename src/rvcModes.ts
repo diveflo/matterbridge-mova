@@ -5,8 +5,8 @@
  * @license Apache-2.0
  */
 
-import type { DeviceStatus, MovaSuctionLevelName, MovaVacuumAndMopMode } from './types.js';
-import { MovaCleaningMode, MovaFanSpeed, MovaState, MovaStatus } from './types.js';
+import type { MovaSuctionLevelName, MovaVacuumAndMopMode } from './types.js';
+import { MovaCleaningMode, MovaFanSpeed } from './types.js';
 
 export const BatChargeState = {
   Unknown: 0,
@@ -99,19 +99,6 @@ export const RVC_OPERATIONAL_STATES = [
   { operationalStateId: RvcOperationalStateValue.Docked },
 ];
 
-const highConfidenceCleaningStates = new Set([MovaState.Cleaning, MovaState.Mopping]);
-const activeCleaningStates = new Set([...highConfidenceCleaningStates, MovaState.ZonedCleaning, MovaState.SpotCleaning, MovaState.ManualCleaning, MovaState.CruiseRunning]);
-const activeCleaningStatuses = new Set([
-  MovaStatus.Cleaning,
-  MovaStatus.Sweeping,
-  MovaStatus.Mopping,
-  MovaStatus.SweepingAndMopping,
-  MovaStatus.SegmentCleaning,
-  MovaStatus.ZoneCleaning,
-  MovaStatus.SpotCleaning,
-]);
-const definitiveDockedStatuses = new Set([MovaStatus.Charging, MovaStatus.ChargingComplete, MovaStatus.Sleeping, MovaStatus.Standby, MovaStatus.Idle]);
-
 const suctionLevels: Record<MovaSuctionLevelName, MovaFanSpeed> = {
   quiet: MovaFanSpeed.Quiet,
   standard: MovaFanSpeed.Standard,
@@ -153,37 +140,6 @@ export function movaToRvcCleanMode(cleaningMode: MovaCleaningMode, fanSpeed: Mov
   if (cleaningMode === MovaCleaningMode.SweepingAndMopping) return rvcCleanModeFor('vac', fanSpeed);
   if (cleaningMode === MovaCleaningMode.Mopping) return rvcCleanModeFor('mop', fanSpeed);
   return rvcCleanModeFor('vac-mop', fanSpeed);
-}
-
-export function getRunModeFromMova(state: MovaState, status: MovaStatus): number {
-  if (status === MovaStatus.BackHome) return RvcRunModeValue.Idle;
-  if (highConfidenceCleaningStates.has(state)) return RvcRunModeValue.Cleaning;
-  if (definitiveDockedStatuses.has(status)) return RvcRunModeValue.Idle;
-  if (activeCleaningStates.has(state) || activeCleaningStatuses.has(status)) return RvcRunModeValue.Cleaning;
-  if (state === MovaState.FastMapping || status === MovaStatus.FastMapping) return RvcRunModeValue.Mapping;
-  return RvcRunModeValue.Idle;
-}
-
-const dockBreaks = new Set([MovaStatus.ReturningWashing, MovaStatus.Washing, MovaStatus.SelfWashing, MovaStatus.BackWashing, MovaStatus.AutoEmptying, MovaStatus.FillingWater]);
-
-// A cycle can remain open while the robot is stationary. Use the same evidence
-// for the run mode, room job and operation timer. State 1 alone is ambiguous on the S70.
-export type CyclePhase = 'cleaning' | 'mapping' | 'paused' | 'dockBreak' | 'returning' | 'idle' | 'failed' | 'unknown';
-
-export function cyclePhase({ state, status, cleaningPaused }: DeviceStatus, run: number, op: number): CyclePhase {
-  if (op === RvcOperationalStateValue.Error || state === MovaState.Error || status === MovaStatus.Error) {
-    return cleaningPaused === 1 ? 'paused' : 'failed';
-  }
-  if (state === MovaState.Unknown && status === MovaStatus.Unknown) return 'unknown';
-  if (op === RvcOperationalStateValue.Paused) return 'paused';
-  if (dockBreaks.has(status) || state === MovaState.Washing || state === MovaState.ReturningAutoEmpty) return 'dockBreak';
-  if (op === RvcOperationalStateValue.SeekingCharger) {
-    return cleaningPaused === 1 ? 'dockBreak' : 'returning';
-  }
-  if (cleaningPaused === 1 && (op === RvcOperationalStateValue.Charging || op === RvcOperationalStateValue.Docked)) return 'dockBreak';
-  if (run === RvcRunModeValue.Mapping) return 'mapping';
-  if (run === RvcRunModeValue.Cleaning && op === RvcOperationalStateValue.Running) return 'cleaning';
-  return 'idle';
 }
 
 const operationalStateNames = new Map<number, string>([

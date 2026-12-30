@@ -14,7 +14,7 @@ import { AnsiLogger, LogLevel } from 'matterbridge/logger';
 import { MovaCloudProtocol } from './movaCloud.js';
 import { discoverAndRegisterDevices, type MovaVacuumDevice } from './mova.js';
 import type { MovaCountry, MovaDevice, DeviceStatus, RoomInfo } from './types.js';
-import { MovaState, MovaStatus } from './types.js';
+import { resolveState } from './state.js';
 
 const MOVA_COUNTRIES = new Set<MovaCountry>(['cn', 'eu', 'us', 'sg', 'ru']);
 
@@ -36,27 +36,6 @@ const POLLING_INTERVALS = {
   // Idle states: docked, charging, sleeping - poll less frequently
   idle: 120, // seconds (use configured refreshInterval as default)
 } as const;
-
-// States considered "active" for adaptive polling
-const ACTIVE_STATES = new Set([
-  MovaState.Cleaning,
-  MovaState.Mopping,
-  MovaState.GoCharging,
-  MovaState.Returning,
-  MovaState.Washing,
-  MovaState.Drying,
-  MovaState.Defecating,
-  MovaState.Building,
-  MovaState.ManualCleaning,
-  MovaState.ZonedCleaning,
-  MovaState.SpotCleaning,
-  MovaState.FastMapping,
-  MovaState.SecondCleaning,
-  MovaState.StationCleaning,
-  MovaState.Emptying,
-  MovaState.ReturningAutoEmpty,
-  MovaState.CleaningAutoEmpty,
-]);
 
 export class MovaPlatform extends MatterbridgeDynamicPlatform {
   private cloud: MovaCloudProtocol;
@@ -355,14 +334,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
 
   private isActive(did: string): boolean {
     const report = this.lastDeviceStatus.get(did);
-    if (!report) return false;
-    if (this.cloudDevices.get(did)?.model === 'mova.vacuum.r5769a') {
-      // On the S70, state 1 persists through room cleaning and the start of
-      // the return trip. State 13 also occurs while asleep at the dock.
-      if (report.status === MovaStatus.SegmentCleaning || report.status === MovaStatus.Cleaning || report.status === MovaStatus.BackHome) return true;
-      if (report.state === 13 && (report.status === MovaStatus.Sleeping || report.status === MovaStatus.Charging)) return false;
-    }
-    return ACTIVE_STATES.has(report.state);
+    return report !== undefined && resolveState(report).active;
   }
 
   private pollInterval(did: string): number {

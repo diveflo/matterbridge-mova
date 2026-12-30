@@ -9,15 +9,7 @@ import {
 } from 'matterbridge/devices';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import {
-  getMovaApiUrl,
-  getMovaSendCommandEndpoint,
-  getMovaTenantId,
-  getMovaUserAgent,
-  getOperationalErrorFromMova,
-  getOperationalStateFromMova,
-  isSupportedModel,
-} from '../src/constants.js';
+import { getMovaApiUrl, getMovaSendCommandEndpoint, getMovaTenantId, getMovaUserAgent, getOperationalErrorFromMova, isSupportedModel } from '../src/constants.js';
 import { MovaDiagnostics } from '../src/diagnostics.js';
 import { discoverAndRegisterDevices } from '../src/mova.js';
 import { MovaCleaningMode, MovaErrorCode, MovaFanSpeed, MovaState, MovaStatus, MovaWaterFlow, type DeviceStatus, type MovaDevice, type RoomInfo } from '../src/types.js';
@@ -129,24 +121,6 @@ describe('MOVA to Matter status mapping', () => {
     expect(getMovaUserAgent()).toContain('Mova_Smarthome');
     expect(isSupportedModel('mova.vacuum.s70')).toBe(true);
     expect(isSupportedModel('dreame.vacuum.r20')).toBe(false);
-  });
-
-  it('treats definitive dock statuses as authoritative when stale state still says cleaning', () => {
-    expect(getOperationalStateFromMova(MovaState.ManualCleaning, MovaStatus.Charging)).toBe(RvcOperationalState.Charging);
-    expect(getOperationalStateFromMova(MovaState.ZonedCleaning, MovaStatus.ChargingComplete)).toBe(RvcOperationalState.Docked);
-  });
-
-  it('uses active states, known statuses, known states, and safe fallbacks in priority order', () => {
-    expect(getOperationalStateFromMova(MovaState.FastMapping, MovaStatus.Unknown)).toBe(RvcOperationalState.Running);
-    expect(getOperationalStateFromMova(MovaState.Unknown, MovaStatus.BackHome)).toBe(RvcOperationalState.SeekingCharger);
-    expect(getOperationalStateFromMova(MovaState.Dormant, MovaStatus.Unknown)).toBe(RvcOperationalState.Docked);
-    expect(getOperationalStateFromMova(999 as MovaState, MovaStatus.Unknown)).toBe(RvcOperationalState.Running);
-    expect(getOperationalStateFromMova(MovaState.Unknown, MovaStatus.Unknown)).toBe(0);
-    expect(getOperationalStateFromMova(-999 as MovaState, MovaStatus.Unknown)).toBe(RvcOperationalState.Docked);
-  });
-
-  it('keeps paused status higher priority than active states', () => {
-    expect(getOperationalStateFromMova(MovaState.Cleaning, MovaStatus.Paused)).toBe(RvcOperationalState.Paused);
   });
 
   it('maps unknown real error codes to a generic Matter operational error but ignores device-specific non-errors', () => {
@@ -356,7 +330,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('rejects a direct switch from app mapping to cleaning', async () => {
-    const { run, cloud, state } = await createRegisteredVacuum({ initialStatus: status({ state: MovaState.FastMapping, status: MovaStatus.FastMapping }) });
+    const { run, cloud, state } = await createRegisteredVacuum({ initialStatus: status({ state: MovaState.Building, status: MovaStatus.FastMapping }) });
     expect((await run(2)).status).toBe(ModeStatus.InvalidInMode);
     expect(cloud.startCleaning).not.toHaveBeenCalled();
     expect(state()).toMatchObject({ run: 3, op: 1 });
@@ -448,7 +422,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(cloud.startCleaning).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(areas().selectedAreas).toEqual([12]));
     await vi.waitFor(() => expect(areas().progress).toEqual([{ areaId: 12, status: 0, totalOperationalTime: null }]));
-    registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+    registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.SegmentCleaning }));
     await vi.waitFor(() => expect(areas().progress).toEqual([{ areaId: 12, status: 1, totalOperationalTime: null }]));
     expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
   });
@@ -517,7 +491,7 @@ describe('MOVA robotic vacuum endpoint', () => {
   });
 
   it('keeps mapping across Pause and Resume, including a paused status report', async () => {
-    const { registered, state, operate } = await createRegisteredVacuum({ initialStatus: status({ state: MovaState.FastMapping, status: MovaStatus.FastMapping }) });
+    const { registered, state, operate } = await createRegisteredVacuum({ initialStatus: status({ state: MovaState.Building, status: MovaStatus.FastMapping }) });
     await operate('pause');
     await registered.updateStatus(status({ state: 3, status: 1 }));
     expect(state()).toMatchObject({ run: 3, op: 2 });
@@ -578,7 +552,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(registered.startConfirmationDeadline).toBeUndefined();
     expect(state()).toMatchObject({ run: 2, op: 1 });
     expect(completed).not.toHaveBeenCalled();
-    await registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.SegmentCleaning }));
+    await registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.BackHome }));
     expect(state()).toMatchObject({ run: 1, op: 64 });
     expect(completed).toHaveBeenCalledOnce();
   });
@@ -630,6 +604,88 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(completed.mock.calls[1][0]).toMatchObject({ totalOperationalTime: 10, pausedTime: 0 });
   });
 
+  // Only the fields that changed in each report are supplied, in device order.
+  it.each(['resume', 'auto-empty'])('retains the original room job through %s and accepts its delayed result', async (interruption) => {
+    const { registered, endpoint, state, areas } = await createRegisteredVacuum();
+    const completion = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completion);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    let sample = status({ state: 6, status: 6, chargingState: 1, autoEmptyStatus: 0 });
+    const report = async (delta: Partial<DeviceStatus>) => {
+      sample = { ...sample, ...delta };
+      await registered.updateStatus(sample);
+    };
+    await report({ status: 18, taskStatus: 3 });
+    await report({ state: 1, chargingState: 2 });
+    registered.updateRooms([], { receivedAt: start, currentArea: 11, pending: [11, 12] });
+    await vi.waitFor(() => expect(areas().selectedAreas).toEqual([11, 12]));
+    const transitions: [seconds: number, patch: Partial<DeviceStatus>, op: number][] =
+      interruption === 'resume'
+        ? [
+            [10, { status: 1, taskStatus: 8 }, 2],
+            [11, { state: 3 }, 2],
+            [44, { status: 18, taskStatus: 3 }, 1],
+          ]
+        : [
+            [10, { status: 3, chargingState: 5, autoEmptyStatus: 3 }, 64],
+            [11, { state: 28 }, 64],
+            [84, { chargingState: 1 }, 64],
+            [86, { state: 6, status: 6, autoEmptyStatus: 1 }, 65],
+            [90, { state: 22 }, 65],
+            [106, { status: 18, autoEmptyStatus: 3 }, 1],
+          ];
+    for (const [seconds, patch, op] of transitions) {
+      clock.mockReturnValue(start + seconds * 1000);
+      await report(patch);
+      expect(state()).toMatchObject({ run: 2, op });
+    }
+    expect(areas().selectedAreas).toEqual([11, 12]);
+    expect(completion).not.toHaveBeenCalled();
+    await report({ state: 1, chargingState: 2, autoEmptyStatus: 0 });
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 12, completed: [11], pending: [12] });
+    await vi.waitFor(() => expect(areas().progress.map((entry) => entry.status)).toEqual([3, 1]));
+
+    // The final return also has 4.7=3, but no 15.5=3.
+    clock.mockReturnValue(start + 600_000);
+    await report({ status: 3, chargingState: 5 });
+    expect(state()).toMatchObject({ run: 1, op: 64 });
+    await report({ state: 5 });
+    await report({ taskStatus: 0 });
+    await report({ status: 6, state: 6, chargingState: 1, autoEmptyStatus: 1 });
+    registered.updateRoomCleaningResult({ startedAt: Math.floor(start / 1000) * 1000, outcome: 1, blocked: [] });
+    await vi.waitFor(() => expect(areas().progress.map((entry) => entry.status)).toEqual([3, 3]));
+    expect(completion).toHaveBeenCalledOnce();
+    expect(completion.mock.calls[0][0]).toMatchObject({ totalOperationalTime: 600, pausedTime: interruption === 'resume' ? 34 : 0 });
+  });
+
+  it('keeps a cancelled room skipped through standby and arrival without starting phantom jobs', async () => {
+    const { registered, endpoint, run, operate, state, select, areas } = await createRegisteredVacuum();
+    const completion = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completion);
+    await select([11]);
+    await run(2);
+    await registered.updateStatus(status({ state: 1, status: 18, taskStatus: 3 }));
+    await operate('pause');
+    await registered.updateStatus(status({ state: 3, status: 1, taskStatus: 8 }));
+    await operate('goHome');
+    for (const [physical, activity, taskStatus, chargingState, op] of [
+      [3, 17, 8, 2, 0],
+      [3, 17, 0, 2, 0],
+      [2, 17, 0, 2, 0],
+      [5, 3, 0, 5, 64],
+      [5, 3, 0, 1, 64],
+      [5, 6, 0, 1, 65],
+      [6, 6, 0, 1, 65],
+      [22, 6, 0, 1, 65],
+    ]) {
+      await registered.updateStatus(status({ state: physical, status: activity, taskStatus, chargingState, autoEmptyStatus: activity === 6 ? 1 : 0 }));
+      expect(state()).toMatchObject({ run: 1, op });
+    }
+    await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [11], progress: [{ areaId: 11, status: 2 }] }));
+    expect(completion).toHaveBeenCalledOnce();
+  });
+
   it('counts only time spent paused and emits a terminal fault once', async () => {
     const { registered, endpoint } = await createRegisteredVacuum();
     const completed = vi.fn();
@@ -662,7 +718,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await registered.updateStatus(cleaning);
     registered.updateRooms([], { receivedAt: Date.now(), currentArea: 12, completed: [11], pending: [12] });
     for (const sample of [
-      status({ state: MovaState.Washing, status: MovaStatus.Washing }),
+      status({ state: MovaState.Washing, status: MovaStatus.Unknown }),
       status({ state: 5, status: 3, cleaningPaused: 1 }),
       status({ state: 6, status: 6, cleaningPaused: 1 }),
       status({ state: 4, status: 12, cleaningPaused: 1, errorCode: MovaErrorCode.MainBrushJammed }),
@@ -734,9 +790,9 @@ describe('MOVA robotic vacuum endpoint', () => {
   it('updates Matter attributes from cloud status without letting stale cleaning states override docked status', async () => {
     const { registered, endpoint, areas } = await createRegisteredVacuum();
 
-    registered.updateStatus(
+    await registered.updateStatus(
       status({
-        state: MovaState.ManualCleaning,
+        state: MovaState.Sweeping,
         status: MovaStatus.Charging,
         battery: 100,
         currentArea: 12,
@@ -750,18 +806,18 @@ describe('MOVA robotic vacuum endpoint', () => {
     await vi.waitFor(() => expect(areas().currentArea).toBe(12));
   });
 
-  it('does not let stale charging status override high-confidence cleaning state', async () => {
+  it('uses charging activity while the returning state is still cached', async () => {
     const { registered, endpoint } = await createRegisteredVacuum();
 
-    registered.updateStatus(
+    await registered.updateStatus(
       status({
-        state: MovaState.Cleaning,
+        state: MovaState.Returning,
         status: MovaStatus.Charging,
       }),
     );
 
-    await vi.waitFor(() => expect(endpoint.getAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Running));
-    await vi.waitFor(() => expect(endpoint.getAttribute('RvcRunMode', 'currentMode')).toBe(2));
+    await vi.waitFor(() => expect(endpoint.getAttribute('RvcOperationalState', 'operationalState')).toBe(RvcOperationalState.Charging));
+    await vi.waitFor(() => expect(endpoint.getAttribute('RvcRunMode', 'currentMode')).toBe(1));
   });
 
   it('clears stale charging at start and prioritizes BackHome through the S70 return trip', async () => {
@@ -800,8 +856,8 @@ describe('MOVA robotic vacuum endpoint', () => {
 
     registered.updateStatus(
       status({
-        state: MovaState.Cleaning,
-        status: MovaStatus.Sweeping,
+        state: MovaState.Sweeping,
+        status: MovaStatus.Cleaning,
         battery: 50,
         cleaningMode: MovaCleaningMode.Mopping,
         errorCode: MovaErrorCode.MainBrushJammed,
@@ -810,7 +866,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await vi.waitFor(() => expect(state()).toEqual({ run: 2, op: 3, clean: 8 }));
     expect(endpoint.stateOf(Ops).operationalError.errorStateId).toBe(RvcOperationalState.Stuck);
     await vi.waitFor(() => expect(endpoint.getAttribute('PowerSource', 'batChargeState')).toBe(3));
-    registered.updateStatus(status({ state: MovaState.FastMapping, status: MovaStatus.FastMapping, battery: 100 }));
+    registered.updateStatus(status({ state: MovaState.Building, status: MovaStatus.FastMapping, battery: 100 }));
     await vi.waitFor(() => expect(state().run).toBe(3));
     registered.updateStatus(status({ state: MovaState.Idle, status: MovaStatus.Idle, battery: 100 }));
 
@@ -830,11 +886,11 @@ describe('MOVA robotic vacuum endpoint', () => {
     const { registered, run, select, areas } = await createRegisteredVacuum();
     await select([12]);
     await run(2);
-    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping }));
+    registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.Cleaning }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 1 }] }));
     registered.updateStatus(status({ state: MovaState.Returning, status: MovaStatus.BackHome, currentArea: 11 }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 11, progress: [{ areaId: 12, status: 3 }] }));
-    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping }));
+    registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.Cleaning }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null, progress: [] }));
   });
 
@@ -842,7 +898,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     const { registered, cloud, run, select, areas } = await createRegisteredVacuum();
     await select([12]);
     cloud.cleanRooms.mockImplementationOnce(async () => {
-      registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+      registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.SegmentCleaning }));
       return true;
     });
     await run(2);
@@ -885,7 +941,7 @@ describe('MOVA robotic vacuum endpoint', () => {
 
   it('builds unrestricted progress from known rooms only and filters conflicting evidence', async () => {
     const { registered, areas } = await createRegisteredVacuum();
-    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Cleaning }));
+    registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.Cleaning }));
     registered.updateRooms(rooms, { receivedAt: Date.now(), currentArea: 99, completed: [11, 12, 99], pending: [12] });
     await vi.waitFor(() =>
       expect(areas()).toMatchObject({
@@ -907,7 +963,7 @@ describe('MOVA robotic vacuum endpoint', () => {
         ],
       }),
     );
-    registered.updateStatus(status({ state: MovaState.Washing, status: MovaStatus.Washing }));
+    registered.updateStatus(status({ state: MovaState.Washing, status: MovaStatus.Unknown }));
     registered.updateRooms([], { receivedAt: Date.now(), currentArea: 11, completed: [12] });
     await vi.waitFor(() =>
       expect(areas()).toMatchObject({
@@ -922,7 +978,7 @@ describe('MOVA robotic vacuum endpoint', () => {
 
   it('keeps the last reported room across partial updates, clears unknown IDs and never assumes a route', async () => {
     const { registered, run, select, areas } = await createRegisteredVacuum();
-    const cleaning = status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping });
+    const cleaning = status({ state: MovaState.Sweeping, status: MovaStatus.Cleaning });
     await select([12, 11]);
     await run(2);
     registered.updateStatus(cleaning);
@@ -969,7 +1025,7 @@ describe('MOVA robotic vacuum endpoint', () => {
 
   it('keeps an unrestricted job dynamic and retains its final progress until the next run', async () => {
     const { registered, areas } = await createRegisteredVacuum();
-    const cleaning = status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping });
+    const cleaning = status({ state: MovaState.Sweeping, status: MovaStatus.Cleaning });
     registered.updateStatus(cleaning);
     await vi.waitFor(() => expect(areas().progress).toEqual([]));
     registered.updateStatus({ ...cleaning, currentArea: 11 });
@@ -1003,7 +1059,7 @@ describe('MOVA robotic vacuum endpoint', () => {
 
   it('distinguishes travel, dock breaks and paused work from a confirmed segment clean', async () => {
     const { registered, run, select, areas } = await createRegisteredVacuum();
-    const cleaning = status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning });
+    const cleaning = status({ state: MovaState.Sweeping, status: MovaStatus.SegmentCleaning });
     await select([12]);
     await run(2);
     registered.updateStatus(status());
@@ -1012,7 +1068,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     registered.updateStatus({ ...cleaning, currentArea: 12 });
     registered.updateStatus(status({ state: MovaState.Paused, status: MovaStatus.Paused }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 0 }] }));
-    registered.updateStatus(status({ state: MovaState.Washing, status: MovaStatus.Washing }));
+    registered.updateStatus(status({ state: MovaState.Washing, status: MovaStatus.Unknown }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 0 }] }));
     registered.updateStatus(cleaning);
     await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] }));
@@ -1024,7 +1080,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     const { registered, run, operate, select, areas } = await createRegisteredVacuum();
     await select([12, 11]);
     await run(2);
-    registered.updateStatus(status({ state: MovaState.Cleaning, status: MovaStatus.Sweeping, currentArea: 12 }));
+    registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.Cleaning, currentArea: 12 }));
     if (action === 'fault') registered.updateStatus(status({ state: MovaState.Error, status: MovaStatus.Error, errorCode: MovaErrorCode.MainBrushJammed }));
     else if (action === 'stop') await run(1);
     else await operate('goHome');
@@ -1143,7 +1199,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await select([11]);
     await run(2);
     now.mockReturnValue(180_000);
-    await registered.updateStatus(status({ state: MovaState.ZonedCleaning, status: MovaStatus.SegmentCleaning }));
+    await registered.updateStatus(status({ state: MovaState.Sweeping, status: MovaStatus.SegmentCleaning }));
     await vi.waitFor(() => expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null, progress: [] }));
     expect(completed.mock.calls[0][0].completionErrorCode).toBe(ErrorState.UnableToStartOrResume);
     now.mockReturnValue(190_000);

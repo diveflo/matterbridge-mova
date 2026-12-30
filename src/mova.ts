@@ -14,12 +14,10 @@ import { RoomProgress, serviceAreas, type AreaReport } from './serviceArea.js';
 import type { MovaPlatform } from './platform.js';
 import type { MovaCloudProtocol } from './movaCloud.js';
 import type { MovaDevice, DeviceStatus, RoomCleaningResult, RoomInfo, RoomTracking } from './types.js';
-import { MovaStatus, MovaCleaningMode } from './types.js';
-import { getOperationalStateFromMova, getOperationalErrorFromMova } from './constants.js';
+import { MovaCleaningMode } from './types.js';
+import { resolveState, type CyclePhase } from './state.js';
 import {
   BatChargeState,
-  cyclePhase,
-  type CyclePhase,
   RvcOperationalStateValue as Operational,
   RvcRunModeValue as RunMode,
   RVC_OPERATIONAL_STATES,
@@ -28,7 +26,6 @@ import {
   configuredSuctionLevel,
   configuredVacuumAndMopMode,
   defaultRvcCleanMode,
-  getRunModeFromMova,
   movaToRvcCleanMode,
   operationalStateName,
   runModeName,
@@ -98,11 +95,9 @@ export async function discoverAndRegisterDevices(
   const supportedAreas = serviceAreas(rooms.length ? rooms : [{ id: HOME_AREA, name: 'Home' }]);
   const roomProgress = new RoomProgress(supportedAreas.map((area) => area.areaId));
 
-  // Determine initial operational state
-  const initialOperationalState = initialStatus ? getOperationalStateFromMova(initialStatus.state, initialStatus.status) : Operational.Docked;
-
-  // Determine initial run mode from status (must match logic in updateStatus)
-  const initialRunMode = initialStatus ? getRunModeFromMova(initialStatus.state, initialStatus.status) : RunMode.Idle;
+  const initial = initialStatus && resolveState(initialStatus);
+  const initialOperationalState = initial?.op ?? Operational.Docked;
+  const initialRunMode = initial?.run ?? RunMode.Idle;
 
   const rvc = new RoboticVacuumCleaner(device.name, device.did, {
     mode: 'server',
@@ -332,10 +327,7 @@ export async function discoverAndRegisterDevices(
 
   async function updateStatus(status: DeviceStatus): Promise<void> {
     const startsAtReceipt = acceptedStarts;
-    const rawRun = getRunModeFromMova(status.state, status.status);
-    const error = getOperationalErrorFromMova(status.errorCode);
-    const op = error === null ? getOperationalStateFromMova(status.state, status.status) : Operational.Error;
-    const phase = cyclePhase(status, rawRun, op);
+    const { phase, op, run: reportedMode, error, charge } = resolveState(status);
     latestStatus = { status, phase };
     const deadline = roomProgress.startConfirmationDeadline;
     if (phase === 'unknown' || (phase === 'idle' && deadline !== undefined && Date.now() < deadline)) return;
@@ -351,8 +343,7 @@ export async function discoverAndRegisterDevices(
         // A pre-acknowledgement dock report may have waited behind Start's lock.
         if (phase === 'idle' && startsAtReceipt !== acceptedStarts) return;
         const operational = agent.get(OperationalServer);
-        const interrupted = phase === 'paused' || phase === 'dockBreak';
-        const run = interrupted ? runMode.state.currentMode : phase === 'returning' ? RunMode.Idle : rawRun;
+        const run = reportedMode ?? runMode.state.currentMode;
         const failure = unconfirmed
           ? OperationalState.ErrorState.UnableToStartOrResume
           : phase === 'failed'
@@ -369,11 +360,7 @@ export async function discoverAndRegisterDevices(
         if (pendingCleanMode === undefined && status.cleaningMode !== undefined) clean.state.currentMode = movaToRvcCleanMode(status.cleaningMode, status.fanSpeed);
 
         if (status.battery > 0) battery.state.batPercentRemaining = status.battery * 2;
-        if (status.battery > 0 || op === Operational.Running || op === Operational.SeekingCharger) {
-          const charging = op === Operational.Charging || (op === Operational.Docked && status.status === MovaStatus.ChargingComplete);
-          const full = status.battery >= 100 && (charging || op === Operational.Docked);
-          battery.state.batChargeState = full ? BatChargeState.IsAtFullCharge : charging ? BatChargeState.IsCharging : BatChargeState.IsNotCharging;
-        }
+        if (charge !== undefined) battery.state.batChargeState = charge;
       });
     } catch (error) {
       log.error(`Failed to update vacuum status: ${error}`);

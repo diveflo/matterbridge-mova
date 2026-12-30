@@ -469,10 +469,10 @@ describe('MOVA MQTT status updates', () => {
     const report = (...params: unknown[]) => client.emit('message', '/status/vacuum-1/', Buffer.from(JSON.stringify({ data: { params } })));
     report(prop(4, 4, MovaFanSpeed.Max));
     expect(publish).not.toHaveBeenCalled();
-    report(prop(2, 1, MovaState.Cleaning), prop(4, 1, MovaStatus.Sweeping));
+    report(prop(2, 1, MovaState.Sweeping), prop(4, 1, MovaStatus.Cleaning));
     report(prop(4, 4, MovaFanSpeed.Max));
     report(prop(3, 1, 81));
-    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ state: MovaState.Cleaning, status: MovaStatus.Sweeping, fanSpeed: MovaFanSpeed.Max, battery: 81 }));
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ state: MovaState.Sweeping, status: MovaStatus.Cleaning, fanSpeed: MovaFanSpeed.Max, battery: 81 }));
     publish.mockClear();
     report(prop(4, 4, MovaFanSpeed.Max));
     report(prop(3, 1, 81));
