@@ -50,6 +50,7 @@ import { startMqttConnection } from './mqttConnection.js';
 import { MAP_METHODS, MapDownloads, type MapMethod, readMapBody } from './mapStorage.js';
 import { MovaMapReader } from './mapParser.js';
 import { checkDeviceReply, mergeStatus } from './miot.js';
+import { diagnosticProperties, MovaDiagnostics } from './diagnostics.js';
 
 // Buffer time before token expiry to trigger refresh (5 minutes)
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -84,8 +85,11 @@ export class MovaCloudProtocol {
   private loginCredentials: { username: string; password: string; country: MovaCountry } | null = null;
   private refreshPromise: Promise<boolean> | null = null;
 
-  constructor(log: AnsiLogger) {
+  readonly diagnostics?: MovaDiagnostics;
+
+  constructor(log: AnsiLogger, diagnostics = false) {
     this.log = log;
+    if (diagnostics) this.diagnostics = new MovaDiagnostics(log);
   }
 
   private requestSignal(): AbortSignal {
@@ -437,14 +441,17 @@ export class MovaCloudProtocol {
     this.activePolls.set(did, poll);
     const signal = AbortSignal.any([this.requestSignal(), poll.signal]);
     try {
-      const response = await this.sendCloudCommand(did, 'get_properties', Object.values(MIOT_PROPERTIES), signal);
+      const properties = this.diagnostics ? diagnosticProperties : Object.values(MIOT_PROPERTIES);
+      const response = await this.sendCloudCommand(did, 'get_properties', properties, signal);
       if (signal.aborted) return null;
+      this.diagnostics?.forDevice(did).properties('POLL', response);
       const status = mergeStatus(did, response, 'poll', this.cachedStatus.get(did));
       if (!status) return null;
       this.cachedStatus.set(did, status);
       this.log.info(`Device status: state=${status.state}, status=${status.status}, battery=${status.battery}%`);
       return status;
     } catch (error) {
+      if (!poll.signal.aborted && !this.shutdown.signal.aborted) this.diagnostics?.forDevice(did).properties('POLL', null);
       if (!signal.aborted) this.log.error(`Failed to get device properties: ${error}`);
       return null;
     } finally {
@@ -592,6 +599,7 @@ export class MovaCloudProtocol {
       return false;
     }
 
+    const trace = this.diagnostics?.forDevice(device.did);
     this.mqttConnections.get(device.did)?.stop();
     const connection = startMqttConnection({
       device,
@@ -603,7 +611,10 @@ export class MovaCloudProtocol {
         const valid = await refresh;
         return valid ? this.session : null;
       },
-      onConnectionChange,
+      onConnectionChange: (ready) => {
+        trace?.changes('LINK', { mqtt: ready ? 'ready' : 'offline' });
+        onConnectionChange?.(ready);
+      },
       onReady: (client, signal) => this.requestMapDataViaMqtt(device.did, client, signal),
       onMessage: (topic, payload, signal) => this.handleMqttMessage(device.did, topic, payload, signal),
     });
@@ -703,6 +714,7 @@ export class MovaCloudProtocol {
         const props = params as Array<{ siid?: number; piid?: number; value?: unknown }>;
 
         // Parse device status (only if relevant properties are present)
+        this.diagnostics?.forDevice(did).properties('MQTT', params);
         const status = this.parseStatusFromMqtt(did, params);
         if (status) {
           const callback = this.deviceStatusCallbacks.get(did);
@@ -736,6 +748,7 @@ export class MovaCloudProtocol {
       // Handle result field (response to get_properties)
       const resultArray = innerData.result ?? data.result;
       if (Array.isArray(resultArray)) {
+        this.diagnostics?.forDevice(did).properties('MQTT-RESULT', resultArray);
         this.log.debug(`MQTT result array with ${resultArray.length} items`);
         const results = resultArray as Array<{ siid?: number; piid?: number; value?: unknown; code?: number }>;
 
@@ -1172,6 +1185,7 @@ export class MovaCloudProtocol {
     this.deviceStatusCallbacks.clear();
     this.roomUpdateCallbacks.clear();
     this.cleaningResultCallbacks.clear();
+    this.diagnostics?.clear();
     this.lastRoomLog.clear();
     this.cachedStatus.clear();
     this.cachedRooms.clear();

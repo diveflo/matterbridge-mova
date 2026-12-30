@@ -18,6 +18,7 @@ import {
   getOperationalStateFromMova,
   isSupportedModel,
 } from '../src/constants.js';
+import { MovaDiagnostics } from '../src/diagnostics.js';
 import { discoverAndRegisterDevices } from '../src/mova.js';
 import { MovaCleaningMode, MovaErrorCode, MovaFanSpeed, MovaState, MovaStatus, MovaWaterFlow, type DeviceStatus, type MovaDevice, type RoomInfo } from '../src/types.js';
 
@@ -103,7 +104,7 @@ async function createRegisteredVacuum(options: { config?: Record<string, unknown
 
   const registered = await discoverAndRegisterDevices(
     platform as never,
-    cloud as never,
+    (options.config?.diagnostics === true ? { ...cloud, diagnostics: new MovaDiagnostics(log) } : cloud) as never,
     movaDevice,
     options.roomList ?? rooms,
     options.initialStatus === undefined ? status() : options.initialStatus,
@@ -181,8 +182,47 @@ describe('MOVA robotic vacuum endpoint', () => {
     await mdns.close();
   });
 
+  it('traces accepted and failed commands, map deltas, committed Matter changes and completion without room names or device IDs', async () => {
+    const { registered, select, run, operate, log, cloud } = await createRegisteredVacuum({ config: { diagnostics: true } });
+    const trace = () =>
+      log.info.mock.calls
+        .map(([line]) => line as string)
+        .filter((line) => line.startsWith('[MOVA-DIAG]'))
+        .join('\n');
+    const start = Math.floor(Date.now() / 1000) * 1000;
+    vi.spyOn(Date, 'now').mockReturnValue(start);
+    await select([11]);
+    await run(2);
+    await registered.updateStatus(status({ state: 1, status: 18 }));
+    const tracking = { receivedAt: Date.now(), currentArea: 11, completed: [], pending: [11] };
+    registered.updateRooms(rooms, tracking);
+    registered.updateRooms(rooms, tracking);
+    await vi.waitFor(() => expect(trace()).toContain('progress=[11:1]'));
+    cloud.pauseCleaning.mockRejectedValueOnce(new Error('private-error'));
+    await operate('pause');
+    await operate('pause');
+    await operate('resume');
+    await registered.updateStatus(status({ state: 5, status: 3 }));
+    registered.updateRoomCleaningResult({ startedAt: start, outcome: 1, blocked: [] });
+    await vi.waitFor(() => expect(trace()).toContain('progress=[11:3]'));
+    const lines = trace();
+    expect(lines).toContain('MATTER run=Idle');
+    expect(lines).toContain('CMD Start rooms=[11] mode=');
+    expect(lines).toContain('ACK Start');
+    expect(lines).toContain('MATTER run=Cleaning op=Running');
+    expect(lines).toContain('FAILED Pause');
+    expect(lines).toContain('MATTER op=Paused');
+    expect(lines).toContain('ACK Resume');
+    expect(lines.match(/ MAP /g)).toHaveLength(1);
+    expect(lines).toContain('MAP current=11 completed=[] pending=[11]');
+    expect(lines).toContain('COMPLETE error=0 totalSeconds=');
+    expect(lines).toContain('RESULT outcome=1 blocked=[] applied=true');
+    expect(lines).not.toMatch(/vacuum-1|MOVA S70|Kitchen|Hallway|private-error/);
+  });
+
   it('registers a Matter RVC with service areas generated from rooms', async () => {
-    const { registered, endpoint, registerDevice, areas } = await createRegisteredVacuum();
+    const { registered, endpoint, registerDevice, areas, log } = await createRegisteredVacuum();
+    expect(log.info).not.toHaveBeenCalledWith(expect.stringContaining('[MOVA-DIAG]'));
 
     expect(registerDevice).toHaveBeenCalledWith(endpoint);
     expect(registered.did).toBe(movaDevice.did);

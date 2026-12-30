@@ -81,7 +81,7 @@ export class MovaPlatform extends MatterbridgeDynamicPlatform {
     }
 
     // Initialize cloud protocol
-    this.cloud = new MovaCloudProtocol(log);
+    this.cloud = new MovaCloudProtocol(log, config.diagnostics === true);
 
     // Get refresh interval from config (default 120 seconds)
     const configuredRefreshInterval = config.refreshInterval;

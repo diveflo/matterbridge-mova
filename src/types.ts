@@ -11,6 +11,7 @@ export interface MovaConfig {
   password: string;
   country: MovaCountry;
   refreshInterval?: number;
+  diagnostics?: boolean;
   unregisterOnShutdown?: boolean;
   suctionLevel?: MovaSuctionLevelName;
   vacuumAndMopMode?: MovaVacuumAndMopMode;
