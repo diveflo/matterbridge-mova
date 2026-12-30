@@ -13,12 +13,10 @@ export interface MovaConfig {
   refreshInterval?: number;
   diagnostics?: boolean;
   unregisterOnShutdown?: boolean;
-  suctionLevel?: MovaSuctionLevelName;
   vacuumAndMopMode?: MovaVacuumAndMopMode;
 }
 
 export type MovaCountry = 'cn' | 'eu' | 'us' | 'sg' | 'ru';
-export type MovaSuctionLevelName = 'quiet' | 'standard' | 'intense' | 'max';
 export type MovaVacuumAndMopMode = 'vac-mop' | 'vac-then-mop';
 
 // Authentication types

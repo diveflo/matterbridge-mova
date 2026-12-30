@@ -5,7 +5,7 @@
  * @license Apache-2.0
  */
 
-import type { MovaSuctionLevelName, MovaVacuumAndMopMode } from './types.js';
+import type { MovaVacuumAndMopMode } from './types.js';
 import { MovaCleaningMode, MovaFanSpeed } from './types.js';
 
 export const BatChargeState = {
@@ -93,18 +93,6 @@ export const RVC_SUPPORTED_CLEAN_MODES = RVC_CLEAN_MODES.map(({ label, mode, mod
 // Standard states (0-127) must not have an operationalStateLabel.
 export const RVC_OPERATIONAL_STATES = Object.values(RvcOperationalStateValue).map((operationalStateId) => ({ operationalStateId }));
 
-const suctionLevels: Record<MovaSuctionLevelName, MovaFanSpeed> = {
-  quiet: MovaFanSpeed.Quiet,
-  standard: MovaFanSpeed.Standard,
-  intense: MovaFanSpeed.Intense,
-  max: MovaFanSpeed.Max,
-};
-
-export function configuredSuctionLevel(value: unknown): MovaFanSpeed {
-  if (typeof value === 'string' && Object.hasOwn(suctionLevels, value)) return suctionLevels[value as MovaSuctionLevelName];
-  return MovaFanSpeed.Standard;
-}
-
 export function configuredVacuumAndMopMode(value: unknown): MovaVacuumAndMopMode {
   return value === 'vac-then-mop' ? 'vac-then-mop' : 'vac-mop';
 }
@@ -118,19 +106,15 @@ export function rvcToMovaCleanMode(rvcMode: number, vacuumAndMopMode: MovaVacuum
   return MovaCleaningMode.MopOnly;
 }
 
-export function rvcToMovaFanSpeed(rvcMode: number, fallback: MovaFanSpeed): MovaFanSpeed {
-  return cleanModeByMode.get(rvcMode)?.fanSpeed ?? fallback;
+export function rvcToMovaFanSpeed(rvcMode: number): MovaFanSpeed | undefined {
+  return cleanModeByMode.get(rvcMode)?.fanSpeed;
 }
 
 function rvcCleanModeFor(cleanMode: RvcCleanModeDefinition['cleanMode'], fanSpeed: MovaFanSpeed): number {
   return RVC_CLEAN_MODES.find((entry) => entry.cleanMode === cleanMode && (entry.fanSpeed === fanSpeed || entry.fanSpeed === undefined))?.mode ?? 1;
 }
 
-export function defaultRvcCleanMode(fanSpeed: MovaFanSpeed): number {
-  return rvcCleanModeFor('vac', fanSpeed);
-}
-
-export function movaToRvcCleanMode(cleaningMode: MovaCleaningMode, fanSpeed: MovaFanSpeed): number {
+export function movaToRvcCleanMode(cleaningMode: MovaCleaningMode, fanSpeed: MovaFanSpeed = MovaFanSpeed.Standard): number {
   if (cleaningMode === MovaCleaningMode.VacuumOnly) return rvcCleanModeFor('vac', fanSpeed);
   if (cleaningMode === MovaCleaningMode.MopOnly) return rvcCleanModeFor('mop', fanSpeed);
   return rvcCleanModeFor('vac-mop', fanSpeed);

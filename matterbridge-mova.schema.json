@@ -24,12 +24,6 @@
       "default": 120,
       "minimum": 30
     },
-    "suctionLevel": {
-      "description": "Fallback suction level used when a Matter clean-mode selection does not include suction",
-      "type": "string",
-      "enum": ["quiet", "standard", "intense", "max"],
-      "default": "standard"
-    },
     "vacuumAndMopMode": {
       "description": "What Apple Home's Vacuum & Mop mode should start on MOVA",
       "type": "string",
