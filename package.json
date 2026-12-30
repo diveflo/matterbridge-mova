@@ -43,6 +43,7 @@
     "dist",
     "matterbridge-mova.schema.json",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {

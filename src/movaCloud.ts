@@ -906,7 +906,7 @@ export class MovaCloudProtocol {
   // Wait for each device acknowledgement before sending the next write or starting the job.
   private async configureCleaning(did: string, mode?: MovaCleaningMode, fan?: MovaFanSpeed): Promise<void> {
     if (mode !== undefined) await this.setCleaningMode(did, mode);
-    if (fan !== undefined) await this.setSuctionLevel(did, fan);
+    if (mode !== MovaCleaningMode.MopOnly && fan !== undefined) await this.setSuctionLevel(did, fan);
   }
 
   /**
@@ -914,7 +914,7 @@ export class MovaCloudProtocol {
    *
    * @param did - Device ID
    * @param cleaningMode - Optional cleaning mode to set before starting
-   * @param fanSpeed - Optional suction level to set before starting
+   * @param fanSpeed - Optional suction level for modes that vacuum
    * @param confirm - Whether to poll and confirm command success
    */
   async startCleaning(did: string, cleaningMode?: MovaCleaningMode, fanSpeed?: MovaFanSpeed, confirm: boolean = false): Promise<boolean> {
@@ -1037,11 +1037,13 @@ export class MovaCloudProtocol {
    * @param roomIds
    * @param repeat - Number of cleaning passes (default 1)
    * @param cleaningMode - Cleaning mode for property 4.23
+   * @param fanSpeed - Optional suction level for modes that vacuum
    */
   async cleanRooms(did: string, roomIds: number[], repeat: number = 1, cleaningMode: MovaCleaningMode = MovaCleaningMode.VacuumOnly, fanSpeed?: MovaFanSpeed): Promise<boolean> {
     try {
+      // The room tuple still needs suction for Mop Only. Capture it before changing mode.
+      const suction = (cleaningMode === MovaCleaningMode.MopOnly ? this.cachedStatus.get(did)?.fanSpeed : fanSpeed) ?? MovaFanSpeed.Standard;
       await this.configureCleaning(did, cleaningMode, fanSpeed);
-      const suction = fanSpeed ?? MovaFanSpeed.Standard;
       const payload = roomCleaningPayload(roomIds, repeat, cleaningMode, suction);
       this.log.info(`Starting room clean for ${roomIds.join(', ')} (mode=${cleaningMode}, fan=${suction})`);
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startCustom.siid, MIOT_ACTIONS.startCustom.aiid, payload]);

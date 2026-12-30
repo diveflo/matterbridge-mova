@@ -31,16 +31,17 @@ afterEach(() => {
 
 describe('device acknowledgments', () => {
   it('accepts S70 setup and action replies with successful nested results', async () => {
-    const { cloud, fetch } = await loggedIn();
+    const { cloud, fetch, mqtt } = await loggedIn();
     fetch
       .mockResolvedValueOnce(reply([{ did, siid: 4, piid: 23, code: 0 }]))
       .mockResolvedValueOnce(reply([{ did, siid: 4, piid: 4, code: 0 }], 2))
       .mockResolvedValueOnce(reply({ did, siid: 4, aiid: 1, out: [], code: 0 }, 3));
-    expect(await cloud.cleanRooms(did, [2, 3], 1, MovaCleaningMode.MopOnly, MovaFanSpeed.Standard)).toBe(true);
+    mqtt(prop(2, 1, 6), prop(4, 4, MovaFanSpeed.Max));
+    expect(await cloud.cleanRooms(did, [2, 3], 1, MovaCleaningMode.VacuumAndMop, MovaFanSpeed.Standard)).toBe(true);
     expect(fetch).toHaveBeenCalledTimes(3);
     const commands = fetch.mock.calls.map(([, options]) => JSON.parse(String(options?.body)).data);
     expect(commands).toEqual([
-      { did, id: 1, method: 'set_properties', params: [{ did, siid: 4, piid: 23, value: 1 }] },
+      { did, id: 1, method: 'set_properties', params: [{ did, siid: 4, piid: 23, value: 0 }] },
       { did, id: 2, method: 'set_properties', params: [{ did, siid: 4, piid: 4, value: 1 }] },
       {
         did,
@@ -61,6 +62,33 @@ describe('device acknowledgments', () => {
                 ],
               }),
             },
+          ],
+        },
+      },
+    ]);
+  });
+
+  it.each([MovaFanSpeed.Max, MovaFanSpeed.Quiet, undefined])('keeps suction in the mop-only room tuple without writing 4.4 (reported=%s)', async (reported) => {
+    const { cloud, fetch, mqtt } = await loggedIn();
+    mqtt(prop(2, 1, 6), prop(4, 1, 6));
+    if (reported !== undefined) mqtt(prop(4, 4, reported));
+    mqtt(prop(3, 1, 85), prop(4, 4, 99));
+    fetch.mockResolvedValueOnce(reply([{ did, siid: 4, piid: 23, code: 0 }])).mockResolvedValueOnce(reply({ did, siid: 4, aiid: 1, code: 0 }, 2));
+    expect(await cloud.cleanRooms(did, [3], 1, MovaCleaningMode.MopOnly)).toBe(true);
+    const commands = fetch.mock.calls.map(([, options]) => JSON.parse(String(options?.body)).data);
+    expect(commands).toEqual([
+      { did, id: 1, method: 'set_properties', params: [{ did, siid: 4, piid: 23, value: 1 }] },
+      {
+        did,
+        id: 2,
+        method: 'action',
+        params: {
+          did,
+          siid: 4,
+          aiid: 1,
+          in: [
+            { piid: 1, value: 18 },
+            { piid: 10, value: JSON.stringify({ selects: [[3, 1, reported ?? MovaFanSpeed.Standard, 2, 1]] }) },
           ],
         },
       },

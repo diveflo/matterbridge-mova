@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { MovaCloudProtocol } from '../src/movaCloud.js';
-import type { DeviceStatus } from '../src/types.js';
+import { type DeviceStatus, MovaCleaningMode, MovaFanSpeed } from '../src/types.js';
 
 // Skip the two-second confirmation intervals. The shutdown tests exercise real timers.
 vi.mock('node:timers/promises', async (importOriginal) => ({
@@ -35,6 +35,15 @@ describe('MOVA command confirmation', () => {
     expect(await cloud[command](did, true)).toBe(true);
     expect(send).toHaveBeenCalledExactlyOnceWith(did, 'action', [siid, aiid, []]);
     expect(poll).toHaveBeenCalledTimes(3);
+  });
+
+  it('skips suction for a whole-home mop even if a fan speed is supplied', async () => {
+    const { cloud, send } = setup();
+    expect(await cloud.startCleaning(did, MovaCleaningMode.MopOnly, MovaFanSpeed.Standard)).toBe(true);
+    expect(send.mock.calls).toEqual([
+      [did, 'set_properties', [{ siid: 4, piid: 23, value: 1 }]],
+      [did, 'action', [2, 1, []]],
+    ]);
   });
 
   it('accepts a mop wash at the start of cleaning', async () => {

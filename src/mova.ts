@@ -23,9 +23,7 @@ import {
   RVC_OPERATIONAL_STATES,
   RVC_RUN_MODES,
   RVC_SUPPORTED_CLEAN_MODES,
-  configuredSuctionLevel,
   configuredVacuumAndMopMode,
-  defaultRvcCleanMode,
   movaToRvcCleanMode,
   operationalStateName,
   runModeName,
@@ -84,11 +82,8 @@ export async function discoverAndRegisterDevices(
 ): Promise<MovaVacuumDevice | null> {
   const { log } = platform;
   const trace = cloud.diagnostics?.forDevice(device.did);
-  const suctionLevel = configuredSuctionLevel(platform.config.suctionLevel);
   const vacuumAndMopMode = configuredVacuumAndMopMode(platform.config.vacuumAndMopMode);
-  const initialCleanMode = initialStatus
-    ? movaToRvcCleanMode(initialStatus.cleaningMode ?? MovaCleaningMode.VacuumOnly, initialStatus.fanSpeed)
-    : defaultRvcCleanMode(suctionLevel);
+  const initialCleanMode = movaToRvcCleanMode(initialStatus?.cleaningMode ?? MovaCleaningMode.VacuumOnly, initialStatus?.fanSpeed);
 
   log.info(`Creating Matter RVC device for ${device.name} (${device.model})`);
 
@@ -213,7 +208,7 @@ export async function discoverAndRegisterDevices(
       const mode = pendingCleanMode ?? clean.state.currentMode;
       const movaMode = rvcToMovaCleanMode(mode, vacuumAndMopMode);
       if (movaMode === undefined) return { status: ModeStatus.InvalidInMode, statusText: 'Unknown cleaning mode' };
-      const fan = rvcToMovaFanSpeed(mode, suctionLevel);
+      const fan = rvcToMovaFanSpeed(mode);
       const beforeStart = latestStatus;
       const beforeMap = latestMap;
       const startedAt = Date.now();
@@ -221,7 +216,7 @@ export async function discoverAndRegisterDevices(
       const started = await send(
         'Start',
         () => (wholeHome ? cloud.startCleaning(device.did, movaMode, fan) : cloud.cleanRooms(device.did, targetAreas, 1, movaMode, fan)),
-        trace && ` rooms=${wholeHome ? 'all' : JSON.stringify(targetAreas)} mode=${movaMode} fan=${fan}`,
+        trace && ` rooms=${wholeHome ? 'all' : JSON.stringify(targetAreas)} mode=${movaMode} fan=${fan ?? 'preserve'}`,
       );
       if (!started) return { status: ModeStatus.GenericFailure, statusText: 'MOVA command failed' };
 

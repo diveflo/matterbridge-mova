@@ -40,6 +40,8 @@ matterbridge -enable matterbridge-mova
 
 Restart Matterbridge after installing or updating the plugin.
 
+See the [changelog](https://github.com/diveflo/matterbridge-mova/blob/main/CHANGELOG.md) for release notes and configuration changes.
+
 ## Configuration
 
 Matterbridge reads the plugin schema from `matterbridge-mova.schema.json`.
@@ -53,7 +55,6 @@ Example:
   "username": "your-movahome-account",
   "password": "your-password",
   "country": "eu",
-  "suctionLevel": "standard",
   "vacuumAndMopMode": "vac-mop",
   "refreshInterval": 120
 }
@@ -61,13 +62,14 @@ Example:
 
 ### Options
 
-| Option                 | Required | Default    | Description                                                                                                                            |
-| ---------------------- | -------- | ---------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `username`             | Yes      |            | MOVAhome account username.                                                                                                             |
-| `password`             | Yes      |            | MOVAhome account password.                                                                                                             |
-| `country`              | Yes      | `eu`       | MOVA region: `cn`, `eu`, `us`, `sg`, or `ru`.                                                                                          |
-| `suctionLevel`         | No       | `standard` | Fallback suction used when a Matter clean-mode selection does not include a suction variant: `quiet`, `standard`, `intense`, or `max`. |
-| `vacuumAndMopMode`     | No       | `vac-mop`  | What Apple Home's Vacuum & Mop mode should do: `vac-mop` or `vac-then-mop`.                                                            |
-| `refreshInterval`      | No       | `120`      | Idle polling interval in seconds when MQTT is unavailable. Values below 120 use 120 seconds.                                           |
-| `diagnostics`          | No       | `false`    | Log selected MOVA readings, commands and Matter transitions at info level for troubleshooting.                                         |
-| `unregisterOnShutdown` | No       | `false`    | Unregister devices when the plugin shuts down. Mostly useful during development.                                                       |
+| Option                 | Required | Default   | Description                                                                                    |
+| ---------------------- | -------- | --------- | ---------------------------------------------------------------------------------------------- |
+| `username`             | Yes      |           | MOVAhome account username.                                                                     |
+| `password`             | Yes      |           | MOVAhome account password.                                                                     |
+| `country`              | Yes      | `eu`      | MOVA region: `cn`, `eu`, `us`, `sg`, or `ru`.                                                  |
+| `vacuumAndMopMode`     | No       | `vac-mop` | What Apple Home's Vacuum & Mop mode should do: `vac-mop` or `vac-then-mop`.                    |
+| `refreshInterval`      | No       | `120`     | Idle polling interval in seconds when MQTT is unavailable. Values below 120 use 120 seconds.   |
+| `diagnostics`          | No       | `false`   | Log selected MOVA readings, commands and Matter transitions at info level for troubleshooting. |
+| `unregisterOnShutdown` | No       | `false`   | Unregister devices when the plugin shuts down. Mostly useful during development.               |
+
+For **Mop Only**, the plugin skips the global suction setting. Room commands still require a suction value, so the plugin uses the robot's last reported level and falls back to Standard if none is available.

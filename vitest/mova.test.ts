@@ -257,9 +257,9 @@ describe('MOVA robotic vacuum endpoint', () => {
     await vi.waitFor(() => expect(areas().selectedAreas).toEqual([]));
   });
 
-  it('starts whole-home cleaning with the configured suction and vacuum/mop mode', async () => {
+  it('starts whole-home cleaning with the selected suction and configured vacuum/mop mode', async () => {
     const { cloud, refreshAfterCommand, run, clean } = await createRegisteredVacuum({
-      config: { suctionLevel: 'max', vacuumAndMopMode: 'vac-then-mop' },
+      config: { vacuumAndMopMode: 'vac-then-mop' },
     });
 
     await clean(7);
@@ -354,9 +354,18 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(refreshAfterCommand).toHaveBeenCalledOnce();
     registered.updateStatus(status());
     expect((await run(2)).status).toBe(ModeStatus.Success);
-    expect(cloud.startCleaning).toHaveBeenLastCalledWith(movaDevice.did, MovaCleaningMode.MopOnly, MovaFanSpeed.Standard);
+    expect(cloud.startCleaning).toHaveBeenLastCalledWith(movaDevice.did, MovaCleaningMode.MopOnly, undefined);
     registered.updateStatus(status({ state: 1, status: 18 }));
     await vi.waitFor(() => expect(state().clean).toBe(1));
+  });
+
+  it('defaults to Vacuum Standard before telemetry and leaves suction unset for a mop-only room', async () => {
+    const { run, clean, select, cloud, state } = await createRegisteredVacuum({ initialStatus: null });
+    expect(state().clean).toBe(1);
+    await select([12]);
+    await clean(8);
+    expect((await run(2)).status).toBe(ModeStatus.Success);
+    expect(cloud.cleanRooms).toHaveBeenCalledExactlyOnceWith(movaDevice.did, [12], 1, MovaCleaningMode.MopOnly, undefined);
   });
 
   it('reports a thrown Start as a failure without mutating the endpoint', async () => {
