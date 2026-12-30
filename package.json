@@ -48,7 +48,7 @@
   "scripts": {
     "start": "matterbridge",
     "build": "tsc --project tsconfig.build.json",
-    "buildProduction": "tsc --project tsconfig.build.production.json",
+    "buildProduction": "shx rm -rf dist tsconfig.build.tsbuildinfo && tsc --project tsconfig.build.production.json",
     "clean": "shx rm -rf *.tsbuildinfo dist coverage .cache",
     "cleanBuild": "npm run clean && npm run build",
     "cleanBuildProduction": "npm run clean && npm run buildProduction",
