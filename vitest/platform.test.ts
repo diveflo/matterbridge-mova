@@ -74,7 +74,7 @@ vi.mock('../src/mova.js', () => ({
   discoverAndRegisterDevices: mocks.discoverAndRegisterDevices,
 }));
 
-const { MovaPlatform } = await import('../src/platform.js');
+const { default: initializePlugin } = await import('../src/module.js');
 
 const matterbridge = {
   matterbridgeVersion: '3.11.9',
@@ -121,7 +121,7 @@ function createLog() {
 
 function createPlatform(config: Record<string, unknown> = {}) {
   const log = createLog();
-  const platform = new MovaPlatform(matterbridge as never, log as never, config as never);
+  const platform = initializePlugin(matterbridge as never, log as never, config as never);
   const cloud = mocks.cloudInstances.at(-1);
 
   if (!cloud) {
