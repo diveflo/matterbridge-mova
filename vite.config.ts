@@ -28,6 +28,7 @@ export default defineConfig({
         'src/platform.ts',
         'src/rvcModes.ts',
         'src/serviceArea.ts',
+        'src/state.ts',
         'src/module.ts',
       ],
       exclude: [

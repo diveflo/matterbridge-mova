@@ -98,48 +98,48 @@ export interface RoomCleaningResult {
   blocked: number[];
 }
 
-// Device state enums (siid=2 piid=1 operatingMode)
+// MOVA 2.1 (physical state). Activity codes such as room cleaning and fast
+// mapping belong to 4.1, even when the two fields arrive in the same report.
 export enum MovaState {
   Unknown = -1,
-  Idle = 0,
-  Paused = 1,
-  Cleaning = 2,
-  GoCharging = 3,
+  Sweeping = 1,
+  Idle = 2,
+  Paused = 3,
   Error = 4,
-  Mopping = 5,
+  Returning = 5,
   Charging = 6,
-  Drying = 7,
-  Dormant = 8, // Standby/sleep state after operation
-  Washing = 9, // Self-washing mop pads at dock
-  Returning = 10, // Returning to dock
-  Defecating = 11, // Emptying dustbin to base station
-  Building = 12, // Building/mapping
-  ManualCleaning = 13,
-  Sleeping = 14,
-  WaitingForTask = 15, // Waiting for scheduled task
-  StationPaused = 16, // Station operation paused
-  ManualPaused = 17,
-  ZonedPaused = 18, // Zoned cleaning paused
-  ZonedCleaning = 19,
-  SpotCleaning = 20, // Spot cleaning
-  FastMapping = 21, // Fast mapping mode
-  CruiseWaiting = 22, // Cruise mode waiting
-  CruiseRunning = 23, // Cruise mode active
-  // Extended states (24+)
-  SecondCleaning = 24, // Second pass cleaning
-  HumanFollowing = 25, // Human/pet following mode
-  SpotCleaningPaused = 26,
-  ReturningAutoEmpty = 27, // Returning for auto-empty
-  CleaningAutoEmpty = 28, // Cleaning then auto-empty
-  StationCleaning = 29, // Station self-cleaning
-  ReturningToDrain = 30, // Returning to drain dirty water
-  Draining = 31, // Draining dirty water
-  AutoWaterDraining = 32, // Automatic water draining
-  Emptying = 33, // Emptying dust bin
-  DustBagDrying = 34, // Drying dust bag
-  DustBagDryingPaused = 35,
-  HeadingToExtraCleaning = 36, // Going to extra cleaning spot
-  ExtraCleaning = 37, // Extra cleaning mode
+  Mopping = 7,
+  Drying = 8,
+  Washing = 9,
+  ReturningToWash = 10,
+  Building = 11,
+  SweepingAndMopping = 12,
+  ChargingCompleted = 13,
+  Upgrading = 14,
+  CleanSummon = 15,
+  StationReset = 16,
+  ReturningInstallMop = 17,
+  ReturningRemoveMop = 18,
+  WaterCheck = 19,
+  CleanAddWater = 20,
+  WashingPaused = 21,
+  AutoEmptying = 22,
+  RemoteControl = 23,
+  SmartCharging = 24,
+  SecondCleaning = 25,
+  HumanFollowing = 26,
+  SpotCleaning = 27,
+  ReturningAutoEmpty = 28,
+  WaitingForTask = 29,
+  StationCleaning = 30,
+  ReturningToDrain = 31,
+  Draining = 32,
+  AutoWaterDraining = 33,
+  Emptying = 34,
+  DustBagDrying = 35,
+  DustBagDryingPaused = 36,
+  HeadingToExtraCleaning = 37,
+  ExtraCleaning = 38,
   // High-value states (95+)
   FindingPetPaused = 95,
   FindingPet = 96, // Pet finding/tracking mode
@@ -182,30 +182,11 @@ export enum MovaStatus {
   SummonClean = 24, // Summon cleaning
   Shortcut = 25, // Shortcut execution
   PersonFollow = 26, // Person following
-  WaterCheck = 27,
-  // Dock operations (higher values)
-  Sweeping = 101, // Legacy sweeping status
-  Mopping = 102, // Legacy mopping status
-  SweepingAndMopping = 103, // Vacuum and mop
-  Drying = 104, // Drying mop pads
-  Washing = 105, // Washing mop pads
-  ReturningWashing = 106, // Returning to wash
-  Building = 107, // Building map
-  ChargingComplete = 108,
-  Upgrading = 109,
-  CleanSummarizing = 110, // Clean summary
-  StationReset = 111, // Station reset
-  ReturningDrain = 112, // Returning to drain
-  SelfRepairing = 113, // Self-repair mode
-  SelfWashing = 114, // Self washing
-  BackWashing = 115, // Back washing
-  SelfRefresh = 116, // Self refresh
-  SelfDrying = 117, // Self drying
-  WaterCheckStart = 118,
-  WaterDraining = 119,
-  DryingStart = 120,
-  AutoEmptying = 121, // Auto emptying dust
-  FillingWater = 122, // Filling water tank
+  PetGuarding = 27,
+  AutoArrangement = 28,
+  SmartArrangement = 29,
+  ZonedArrangement = 30,
+  WaterCheck = 1501,
 }
 
 export enum MovaFanSpeed {

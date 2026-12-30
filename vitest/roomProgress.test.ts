@@ -5,7 +5,7 @@ import { MovaState, MovaStatus, MovaFanSpeed, MovaWaterFlow, MovaErrorCode } fro
 
 const start = 1_798_000_000_750;
 const cleaning = {
-  state: MovaState.Paused,
+  state: MovaState.Sweeping,
   status: MovaStatus.SegmentCleaning,
   battery: 85,
   errorCode: MovaErrorCode.None,
@@ -146,7 +146,7 @@ it('builds a stable app selection from partial task lists, even when first obser
 it('keeps explicit map targets and drops transit rooms when MOVA confirms a segment clean late', () => {
   vi.spyOn(Date, 'now').mockReturnValue(start);
   const tracker = new RoomProgress([1, 2, 3, 4]);
-  tracker.update({ ...cleaning, status: MovaStatus.Sweeping }, 'cleaning', [4]);
+  tracker.update({ ...cleaning, status: MovaStatus.Cleaning }, 'cleaning', [4]);
   tracker.observeMap({ receivedAt: start, currentArea: 1, pending: [2, 3] });
   expect(tracker.update(cleaning, 'cleaning', [])).toMatchObject({
     selectedAreas: [2, 3],

@@ -21,8 +21,6 @@ import {
   type RoomInfo,
   type RoomTracking,
   type RoomCleaningResult,
-  MovaState,
-  MovaStatus,
   MovaFanSpeed,
   MovaCleaningMode,
 } from './types.js';
@@ -45,6 +43,8 @@ import {
   MOVA_STATUS_VALUES,
   isSupportedModel,
 } from './constants.js';
+import { resolveState } from './state.js';
+import { RvcOperationalStateValue as Op } from './rvcModes.js';
 import { parseRoomCleaningResult } from './cleaningResult.js';
 import { startMqttConnection } from './mqttConnection.js';
 import { MAP_METHODS, MapDownloads, type MapMethod, readMapBody } from './mapStorage.js';
@@ -918,18 +918,11 @@ export class MovaCloudProtocol {
    * Checks if the device reached the expected state within the timeout.
    *
    * @param did - Device ID
-   * @param expectedStates - Array of acceptable MovaState values
-   * @param expectedStatuses - Array of acceptable MovaStatus values (optional)
+   * @param confirmed - Check the same resolved activity used by the endpoint
    * @param maxAttempts - Maximum poll attempts (default 5)
    * @param pollIntervalMs - Interval between polls in ms (default 2000)
    */
-  private async confirmCommandSuccess(
-    did: string,
-    expectedStates: MovaState[],
-    expectedStatuses?: MovaStatus[],
-    maxAttempts: number = 5,
-    pollIntervalMs: number = 2000,
-  ): Promise<boolean> {
+  private async confirmCommandSuccess(did: string, confirmed: (state: ReturnType<typeof resolveState>) => boolean, maxAttempts = 5, pollIntervalMs = 2000): Promise<boolean> {
     const signal = this.shutdown.signal;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
@@ -945,15 +938,13 @@ export class MovaCloudProtocol {
         continue;
       }
 
-      const stateMatch = expectedStates.includes(status.state);
-      const statusMatch = !expectedStatuses || expectedStatuses.includes(status.status);
-
-      if (stateMatch && statusMatch) {
+      const resolved = resolveState(status);
+      if (resolved.error === null && confirmed(resolved)) {
         this.log.info(`Command confirmed: state=${status.state}, status=${status.status}`);
         return true;
       }
 
-      this.log.debug(`Confirmation poll ${attempt}/${maxAttempts}: state=${status.state}, status=${status.status} (expected states: ${expectedStates.join(',')})`);
+      this.log.debug(`Confirmation poll ${attempt}/${maxAttempts}: state=${status.state}, status=${status.status} phase=${resolved.phase}`);
     }
 
     this.log.warn(`Command confirmation failed after ${maxAttempts} attempts`);
@@ -979,7 +970,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startClean.siid, MIOT_ACTIONS.startClean.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, [MovaState.Cleaning, MovaState.Mopping, MovaState.ZonedCleaning, MovaState.ManualCleaning]);
+        return this.confirmCommandSuccess(did, ({ phase }) => phase === 'cleaning');
       }
       return true;
     } catch (error) {
@@ -999,7 +990,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.stopClean.siid, MIOT_ACTIONS.stopClean.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, [MovaState.Idle, MovaState.Paused, MovaState.Dormant]);
+        return this.confirmCommandSuccess(did, ({ phase }) => phase === 'idle' || phase === 'returning');
       }
       return true;
     } catch (error) {
@@ -1019,7 +1010,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.pauseClean.siid, MIOT_ACTIONS.pauseClean.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, [MovaState.Paused], [MovaStatus.Paused]);
+        return this.confirmCommandSuccess(did, ({ phase }) => phase === 'paused');
       }
       return true;
     } catch (error) {
@@ -1039,7 +1030,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startClean.siid, MIOT_ACTIONS.startClean.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, [MovaState.Cleaning, MovaState.Mopping, MovaState.ZonedCleaning, MovaState.ManualCleaning]);
+        return this.confirmCommandSuccess(did, ({ phase }) => phase === 'cleaning');
       }
       return true;
     } catch (error) {
@@ -1059,11 +1050,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.charge.siid, MIOT_ACTIONS.charge.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(
-          did,
-          [MovaState.Returning, MovaState.GoCharging, MovaState.Charging, MovaState.Idle],
-          [MovaStatus.BackHome, MovaStatus.Charging, MovaStatus.Standby],
-        );
+        return this.confirmCommandSuccess(did, ({ op }) => op === Op.SeekingCharger || op === Op.Charging || op === Op.Docked);
       }
       return true;
     } catch (error) {

@@ -6,21 +6,10 @@
  * @license Apache-2.0
  */
 
-import { MovaState, MovaStatus, MovaErrorCode, type MiotProperty, type MiotAction } from './types.js';
-
-// RVC Operational State IDs (Matter 1.4)
-const RvcOperationalStateId = {
-  Stopped: 0x00,
-  Running: 0x01,
-  Paused: 0x02,
-  Error: 0x03,
-  SeekingCharger: 0x40,
-  Charging: 0x41,
-  Docked: 0x42,
-} as const;
+import { MovaErrorCode, type MiotProperty, type MiotAction } from './types.js';
 
 // RVC Operational Error IDs (Matter 1.4)
-const RvcOperationalErrorId = {
+export const RvcOperationalErrorId = {
   NoError: 0,
   UnableToStartOrResume: 1,
   UnableToCompleteOperation: 2,
@@ -34,113 +23,6 @@ const RvcOperationalErrorId = {
   WaterTankLidOpen: 70,
   MopCleaningPadMissing: 71,
 } as const;
-
-// Mova State to Matter Operational State mapping
-const movaStateToOperationalState: Partial<Record<MovaState, number>> = {
-  [MovaState.Unknown]: RvcOperationalStateId.Stopped,
-  [MovaState.Idle]: RvcOperationalStateId.Docked,
-  [MovaState.Paused]: RvcOperationalStateId.Paused,
-  [MovaState.Cleaning]: RvcOperationalStateId.Running,
-  [MovaState.GoCharging]: RvcOperationalStateId.SeekingCharger,
-  [MovaState.Error]: RvcOperationalStateId.Error,
-  [MovaState.Mopping]: RvcOperationalStateId.Running,
-  [MovaState.Charging]: RvcOperationalStateId.Charging,
-  [MovaState.Drying]: RvcOperationalStateId.Docked,
-  [MovaState.Dormant]: RvcOperationalStateId.Docked,
-  [MovaState.Washing]: RvcOperationalStateId.Docked,
-  [MovaState.Returning]: RvcOperationalStateId.SeekingCharger,
-  [MovaState.Defecating]: RvcOperationalStateId.Docked,
-  [MovaState.Building]: RvcOperationalStateId.Running,
-  [MovaState.ManualCleaning]: RvcOperationalStateId.Running,
-  [MovaState.Sleeping]: RvcOperationalStateId.Docked,
-  [MovaState.WaitingForTask]: RvcOperationalStateId.Docked,
-  [MovaState.StationPaused]: RvcOperationalStateId.Paused,
-  [MovaState.ManualPaused]: RvcOperationalStateId.Paused,
-  [MovaState.ZonedPaused]: RvcOperationalStateId.Paused,
-  [MovaState.ZonedCleaning]: RvcOperationalStateId.Running,
-  [MovaState.SpotCleaning]: RvcOperationalStateId.Running,
-  [MovaState.FastMapping]: RvcOperationalStateId.Running,
-  [MovaState.CruiseWaiting]: RvcOperationalStateId.Docked,
-  [MovaState.CruiseRunning]: RvcOperationalStateId.Running,
-  [MovaState.SecondCleaning]: RvcOperationalStateId.Running,
-  [MovaState.HumanFollowing]: RvcOperationalStateId.Running,
-  [MovaState.SpotCleaningPaused]: RvcOperationalStateId.Paused,
-  [MovaState.ReturningAutoEmpty]: RvcOperationalStateId.SeekingCharger,
-  [MovaState.CleaningAutoEmpty]: RvcOperationalStateId.Running,
-  [MovaState.StationCleaning]: RvcOperationalStateId.Docked,
-  [MovaState.ReturningToDrain]: RvcOperationalStateId.SeekingCharger,
-  [MovaState.Draining]: RvcOperationalStateId.Docked,
-  [MovaState.AutoWaterDraining]: RvcOperationalStateId.Docked,
-  [MovaState.Emptying]: RvcOperationalStateId.Docked,
-  [MovaState.DustBagDrying]: RvcOperationalStateId.Docked,
-  [MovaState.DustBagDryingPaused]: RvcOperationalStateId.Paused,
-  [MovaState.HeadingToExtraCleaning]: RvcOperationalStateId.Running,
-  [MovaState.ExtraCleaning]: RvcOperationalStateId.Running,
-  [MovaState.FindingPetPaused]: RvcOperationalStateId.Paused,
-  [MovaState.FindingPet]: RvcOperationalStateId.Running,
-  [MovaState.Shortcut]: RvcOperationalStateId.Running,
-  [MovaState.Monitoring]: RvcOperationalStateId.Running,
-  [MovaState.MonitoringPaused]: RvcOperationalStateId.Paused,
-  [MovaState.InitialDeepCleaning]: RvcOperationalStateId.Running,
-  [MovaState.InitialDeepCleaningPaused]: RvcOperationalStateId.Paused,
-  [MovaState.Sanitizing]: RvcOperationalStateId.Running,
-  [MovaState.SanitizingWithDry]: RvcOperationalStateId.Running,
-};
-
-// Mova Status to Matter Operational State mapping
-const movaStatusToOperationalState: Partial<Record<MovaStatus, number>> = {
-  [MovaStatus.Unknown]: RvcOperationalStateId.Stopped,
-  [MovaStatus.Idle]: RvcOperationalStateId.Docked,
-  [MovaStatus.Paused]: RvcOperationalStateId.Paused,
-  [MovaStatus.Cleaning]: RvcOperationalStateId.Running,
-  [MovaStatus.BackHome]: RvcOperationalStateId.SeekingCharger,
-  [MovaStatus.PartCleaning]: RvcOperationalStateId.Running,
-  [MovaStatus.FollowWall]: RvcOperationalStateId.Running,
-  [MovaStatus.Charging]: RvcOperationalStateId.Charging,
-  [MovaStatus.OTA]: RvcOperationalStateId.Stopped,
-  [MovaStatus.FCT]: RvcOperationalStateId.Stopped,
-  [MovaStatus.WifiSet]: RvcOperationalStateId.Stopped,
-  [MovaStatus.PowerOff]: RvcOperationalStateId.Stopped,
-  [MovaStatus.Factory]: RvcOperationalStateId.Stopped,
-  [MovaStatus.Error]: RvcOperationalStateId.Error,
-  [MovaStatus.RemoteControl]: RvcOperationalStateId.Running,
-  [MovaStatus.Sleeping]: RvcOperationalStateId.Docked,
-  [MovaStatus.SelfRepair]: RvcOperationalStateId.Running,
-  [MovaStatus.FactoryTest]: RvcOperationalStateId.Stopped,
-  [MovaStatus.Standby]: RvcOperationalStateId.Docked,
-  [MovaStatus.SegmentCleaning]: RvcOperationalStateId.Running,
-  [MovaStatus.ZoneCleaning]: RvcOperationalStateId.Running,
-  [MovaStatus.SpotCleaning]: RvcOperationalStateId.Running,
-  [MovaStatus.FastMapping]: RvcOperationalStateId.Running,
-  [MovaStatus.CruisingPath]: RvcOperationalStateId.Running,
-  [MovaStatus.CruisingPoint]: RvcOperationalStateId.Running,
-  [MovaStatus.SummonClean]: RvcOperationalStateId.Running,
-  [MovaStatus.Shortcut]: RvcOperationalStateId.Running,
-  [MovaStatus.PersonFollow]: RvcOperationalStateId.Running,
-  [MovaStatus.WaterCheck]: RvcOperationalStateId.Docked,
-  [MovaStatus.Sweeping]: RvcOperationalStateId.Running,
-  [MovaStatus.Mopping]: RvcOperationalStateId.Running,
-  [MovaStatus.SweepingAndMopping]: RvcOperationalStateId.Running,
-  [MovaStatus.Drying]: RvcOperationalStateId.Docked,
-  [MovaStatus.Washing]: RvcOperationalStateId.Docked,
-  [MovaStatus.ReturningWashing]: RvcOperationalStateId.SeekingCharger,
-  [MovaStatus.Building]: RvcOperationalStateId.Running,
-  [MovaStatus.ChargingComplete]: RvcOperationalStateId.Docked,
-  [MovaStatus.Upgrading]: RvcOperationalStateId.Stopped,
-  [MovaStatus.CleanSummarizing]: RvcOperationalStateId.Docked,
-  [MovaStatus.StationReset]: RvcOperationalStateId.Docked,
-  [MovaStatus.ReturningDrain]: RvcOperationalStateId.SeekingCharger,
-  [MovaStatus.SelfRepairing]: RvcOperationalStateId.Running,
-  [MovaStatus.SelfWashing]: RvcOperationalStateId.Docked,
-  [MovaStatus.BackWashing]: RvcOperationalStateId.Docked,
-  [MovaStatus.SelfRefresh]: RvcOperationalStateId.Docked,
-  [MovaStatus.SelfDrying]: RvcOperationalStateId.Docked,
-  [MovaStatus.WaterCheckStart]: RvcOperationalStateId.Docked,
-  [MovaStatus.WaterDraining]: RvcOperationalStateId.Docked,
-  [MovaStatus.DryingStart]: RvcOperationalStateId.Docked,
-  [MovaStatus.AutoEmptying]: RvcOperationalStateId.Docked,
-  [MovaStatus.FillingWater]: RvcOperationalStateId.Docked,
-};
 
 // Mova Error Code to Matter Operational Error mapping
 const movaErrorToOperationalError: Partial<Record<MovaErrorCode, number | null>> = {
@@ -273,79 +155,6 @@ export function getMovaTenantId(): string {
 
 export function isSupportedModel(model: string): boolean {
   return model.startsWith('mova.vacuum');
-}
-
-// Statuses that definitively indicate device is at dock (override stale state values)
-const definitiveDockedStatuses = new Set([
-  MovaStatus.Charging,
-  MovaStatus.ChargingComplete,
-  MovaStatus.Sleeping,
-  MovaStatus.Standby,
-  MovaStatus.Idle,
-  MovaStatus.Drying,
-  MovaStatus.Washing,
-  MovaStatus.SelfWashing,
-  MovaStatus.SelfDrying,
-  MovaStatus.AutoEmptying,
-  MovaStatus.FillingWater,
-]);
-
-// States that indicate active operations away from dock
-const activeOperationStates = new Set([
-  MovaState.Cleaning,
-  MovaState.Mopping,
-  MovaState.ZonedCleaning,
-  MovaState.SpotCleaning,
-  MovaState.ManualCleaning,
-  MovaState.CruiseRunning,
-  MovaState.Building,
-  MovaState.FastMapping,
-  MovaState.Returning,
-  MovaState.GoCharging,
-]);
-
-const highConfidenceCleaningStates = new Set([MovaState.Cleaning, MovaState.Mopping]);
-
-/**
- * Map Mova state/status to Matter RVC operational state.
- * The S70 reports state 5 throughout the return trip, even with BackHome confirmed.
- */
-export function getOperationalStateFromMova(state: MovaState, status: MovaStatus): number {
-  const stateMapping = movaStateToOperationalState[state];
-  const statusMapping = movaStatusToOperationalState[status];
-
-  // Paused status takes priority - if vacuum reports paused, honor it
-  if (status === MovaStatus.Paused) {
-    return RvcOperationalStateId.Paused;
-  }
-  if (status === MovaStatus.BackHome) return RvcOperationalStateId.SeekingCharger;
-
-  if (highConfidenceCleaningStates.has(state)) {
-    return RvcOperationalStateId.Running;
-  }
-
-  // Dock statuses override stale state values (e.g., state=ManualCleaning but status=Charging)
-  if (definitiveDockedStatuses.has(status) && statusMapping !== undefined) {
-    return statusMapping;
-  }
-
-  if (activeOperationStates.has(state) && stateMapping !== undefined) {
-    return stateMapping;
-  }
-
-  if (status !== MovaStatus.Unknown && statusMapping !== undefined) {
-    return statusMapping;
-  }
-
-  if (stateMapping !== undefined) {
-    return stateMapping;
-  }
-
-  if (state > 0 && state !== MovaState.Idle && state !== MovaState.Sleeping && state !== MovaState.Dormant) {
-    return RvcOperationalStateId.Running;
-  }
-
-  return RvcOperationalStateId.Docked;
 }
 
 /**

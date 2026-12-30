@@ -18,7 +18,7 @@ The plugin exposes supported MOVA robots as Matter 1.4 Robotic Vacuum Cleaner de
 
 ## Known Limitations
 
-- Model support is intentionally broad (`mova.vacuum.*`) but has currently only been tested on a S70 Roller.
+- The plugin uses the modern MOVA state codes for every `mova.vacuum.*` robot. Only the S70 Roller has been tested on hardware. Older devices that assign different codes to station activities may report those activities incorrectly.
 
 ## Installation
 
@@ -76,6 +76,6 @@ Example:
 
 Each vacuum receives live updates over MQTT. While subscribed, the plugin checks the cloud every 15 minutes, even during cleaning. After a Matter cleaning or docking command, it requests a fresh status even if the command reply was lost. The plugin retries transient read failures within a 15-second deadline. It never automatically repeats a robot action or a settings change.
 
-After an accepted Start, the plugin allows up to 15 seconds for MOVA to confirm cleaning. During that window an old dock report cannot trigger a second Start or prevent Stop. If confirmation is still missing, the plugin requests one more status at the deadline. A confirmed pause or temporary station visit preserves the cleaning cycle and room progress.
+After an accepted Start, the plugin allows up to 15 seconds for MOVA to confirm cleaning. During that window an old dock report cannot trigger a second Start or prevent Stop. If confirmation is still missing, the plugin requests one more status at the deadline. A pause or a mid-clean return for dust collection preserves the cleaning cycle and room progress. A final return ends the cycle, even if the room result arrives after docking.
 
-If MQTT disconnects or the broker rejects all status subscriptions, the plugin polls every 15 seconds during active tasks (including washing and drying) and uses `refreshInterval` while idle. On the S70 Roller (`mova.vacuum.r5769a`), polling uses both state and activity to distinguish room cleaning and returning from sleeping at the dock. When the subscription recovers, the plugin requests one fresh status and then resumes 15-minute checks. A pending command refresh shares that read.
+If MQTT disconnects or the broker rejects all status subscriptions, the plugin polls every 15 seconds during active tasks (including washing and drying) and uses `refreshInterval` while idle. Polling and Matter use the same interpretation of physical state, activity, task and station reports. When the subscription recovers, the plugin requests one fresh status and then resumes 15-minute checks. A pending command refresh shares that read.

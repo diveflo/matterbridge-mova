@@ -9,7 +9,7 @@ import { CommonAreaNamespaceTag as Area } from 'matterbridge/matter';
 import { ServiceArea } from 'matterbridge/matter/clusters';
 
 import { MovaStatus, type DeviceStatus, type RoomCleaningResult, type RoomInfo, type RoomTracking } from './types.js';
-import type { CyclePhase } from './rvcModes.js';
+import type { CyclePhase } from './state.js';
 
 const Progress = ServiceArea.OperationalStatus;
 // The S70 can repeat its pre-start dock state for several seconds after acknowledgement.

@@ -34,7 +34,7 @@ it('accepts real Matter selections and publishes per-room progress on an isolate
     const read = () => rvc.stateOf(service);
     const select = (newAreas: number[]) => rvc.act((agent) => agent.get(service).selectAreas({ newAreas }));
     const cleaning = {
-      state: MovaState.ZonedCleaning,
+      state: MovaState.Sweeping,
       status: MovaStatus.SegmentCleaning,
       battery: 80,
       fanSpeed: MovaFanSpeed.Standard,

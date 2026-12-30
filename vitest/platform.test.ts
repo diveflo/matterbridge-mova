@@ -100,8 +100,8 @@ const discoveredDevice = {
 };
 
 const activeStatus: DeviceStatus = {
-  state: MovaState.Cleaning,
-  status: MovaStatus.Sweeping,
+  state: MovaState.Sweeping,
+  status: MovaStatus.Cleaning,
   battery: 80,
   fanSpeed: MovaFanSpeed.Standard,
   waterFlow: MovaWaterFlow.Medium,
@@ -413,7 +413,7 @@ describe('MOVA platform lifecycle', () => {
     [1, 3, 15],
     [5, 3, 15],
     [6, 6, 120],
-    [22, 6, 120],
+    [22, 6, 15],
   ])('polls the S70 on fallback for state %i and status %i every %i seconds', async (state, status, seconds) => {
     const { platform, cloud } = createPlatform();
     const device = { ...cloudDevice, model: 'mova.vacuum.r5769a' };
@@ -431,13 +431,15 @@ describe('MOVA platform lifecycle', () => {
     expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps state-based polling for models without the S70 observations', async () => {
+  it('uses the same sleeping cadence on a V50 as on the S70', async () => {
     const { platform, cloud } = createPlatform();
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);
     (platform as any).cloudDevices.set(cloudDevice.did, { ...cloudDevice, model: 'mova.vacuum.r2582a' });
     await platform.onConfigure();
     cloud.onDeviceStatus.mock.calls[0][1]({ ...activeStatus, state: 13, status: 14 });
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(cloud.getDeviceProperties).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
     expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
   });
 
