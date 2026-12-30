@@ -9,7 +9,7 @@ import { CommonAreaNamespaceTag as Area } from 'matterbridge/matter';
 import { ServiceArea } from 'matterbridge/matter/clusters';
 
 import { MovaStatus, type DeviceStatus, type RoomCleaningResult, type RoomInfo, type RoomTracking } from './types.js';
-import type { CyclePhase } from './state.js';
+import { isCleaningPhase, type CyclePhase } from './state.js';
 
 const Progress = ServiceArea.OperationalStatus;
 // The S70 can repeat its pre-start dock state for several seconds after acknowledgement.
@@ -58,7 +58,6 @@ function newJob(targets: number[]) {
     targets: [...targets],
     unrestricted: targets.length === 0,
     startedAt: Date.now(),
-    cleaning: false,
     segment: false,
     serviced: new Set<number>(),
     completed: new Set<number>(),
@@ -71,6 +70,7 @@ export class RoomProgress {
   private job?: ReturnType<typeof newJob> & {
     // A live app plan is temporary. Keep the controller's next Start selection separate.
     external?: { previousSelection?: number[]; plan: Set<number> };
+    mapMode?: 'cleaning' | 'returning';
     singleTarget?: number;
     awaitingStartUntil?: number;
     firstMap?: RoomTracking;
@@ -138,7 +138,7 @@ export class RoomProgress {
 
   pause(): AreaReport | undefined {
     if (this.job) {
-      this.job.cleaning = false;
+      this.job.mapMode = undefined;
       this.job.awaitingStartUntil = undefined;
     }
     return this.job && this.report();
@@ -149,11 +149,11 @@ export class RoomProgress {
     this.expireResult();
     const job = this.job;
     if (!job || sample.receivedAt < job.startedAt) return;
-    const returning = job.returningAt !== undefined;
-    if (!job.cleaning && !returning) {
+    if (!job.mapMode) {
       if (job.awaitingStartUntil !== undefined) job.firstMap = sample;
       return;
     }
+    const returning = job.mapMode === 'returning';
     const { completed, pending, currentArea } = sample;
     if (!returning && currentArea !== undefined) this.position = currentArea !== null && this.supported.includes(currentArea) ? currentArea : null;
     if (!returning && job.unrestricted) {
@@ -222,7 +222,7 @@ export class RoomProgress {
     const { status: activity, currentArea } = status;
     if (phase === 'unknown') return;
     if (phase === 'failed' || phase === 'mapping') return this.finish(true);
-    const cleaning = phase === 'cleaning';
+    const cleaning = isCleaningPhase(phase);
     if (this.job?.returningAt !== undefined) {
       if (!cleaning) return;
       this.job = undefined;
@@ -234,8 +234,8 @@ export class RoomProgress {
     }
     const job = this.job;
     if (job) {
-      job.cleaning = cleaning;
-      if (cleaning && job.firstMap) {
+      job.mapMode = phase === 'cleaning' ? 'cleaning' : undefined;
+      if (phase === 'cleaning' && job.firstMap) {
         this.observeMap(job.firstMap);
         job.firstMap = undefined;
       }
@@ -246,8 +246,15 @@ export class RoomProgress {
       if (!job) return { currentArea: this.position };
     }
     if (!job) return;
-    if (phase === 'dockBreak') this.position = undefined;
-    if (phase === 'paused' || phase === 'dockBreak') return this.pause();
+    if (phase === 'paused') return this.pause();
+    if (phase === 'dockBreak' || phase === 'preparing') {
+      this.position = undefined;
+      job.awaitingStartUntil = undefined;
+      job.firstMap = undefined;
+      // Only accept completion evidence during the trip, never from a map at the station.
+      if (activity === MovaStatus.BackHome) job.mapMode = 'returning';
+      return this.report();
+    }
 
     if (cleaning) {
       if (activity === MovaStatus.SegmentCleaning && !job.segment) {
@@ -270,6 +277,7 @@ export class RoomProgress {
 
     if (job.awaitingStartUntil !== undefined) return this.finish(true);
     if (job.segment) {
+      job.mapMode = 'returning';
       job.returningAt = Date.now();
       this.position = undefined;
       return { ...this.report(), ...this.restoreSelection() };

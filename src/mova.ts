@@ -15,7 +15,7 @@ import type { MovaPlatform } from './platform.js';
 import type { MovaCloudProtocol } from './movaCloud.js';
 import type { MovaDevice, DeviceStatus, RoomCleaningResult, RoomInfo, RoomTracking } from './types.js';
 import { MovaCleaningMode } from './types.js';
-import { resolveState, type CyclePhase } from './state.js';
+import { isCleaningPhase, resolveState, type CyclePhase } from './state.js';
 import {
   BatChargeState,
   RvcOperationalStateValue as Operational,
@@ -276,7 +276,7 @@ export async function discoverAndRegisterDevices(
         timing.operationStartedAt = undefined;
         timing.pausedAccumulatedMs = 0;
       }
-      if (phase === 'cleaning' || phase === 'mapping') this.beginOperation();
+      if (isCleaningPhase(phase) || phase === 'mapping') this.beginOperation();
       else if (failure === undefined) this.completeOperation();
     }
 
@@ -331,7 +331,7 @@ export async function discoverAndRegisterDevices(
     latestStatus = { status, phase };
     const deadline = roomProgress.startConfirmationDeadline;
     if (phase === 'unknown' || (phase === 'idle' && deadline !== undefined && Date.now() < deadline)) return;
-    const newExternalJob = phase === 'cleaning' && roomProgress.staleStart;
+    const newExternalJob = isCleaningPhase(phase) && roomProgress.staleStart;
     if (newExternalJob) roomProgress.finish(true);
     const unconfirmed = (phase === 'idle' && deadline !== undefined) || newExternalJob;
     const report = roomProgress.update(status, phase, selection());

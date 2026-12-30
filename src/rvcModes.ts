@@ -38,6 +38,8 @@ export const RvcOperationalStateValue = {
   SeekingCharger: 0x40,
   Charging: 0x41,
   Docked: 0x42,
+  EmptyingDustBin: 0x43,
+  CleaningMop: 0x44,
 } as const;
 
 export const RvcRunModeValue = {
@@ -97,6 +99,8 @@ export const RVC_OPERATIONAL_STATES = [
   { operationalStateId: RvcOperationalStateValue.SeekingCharger },
   { operationalStateId: RvcOperationalStateValue.Charging },
   { operationalStateId: RvcOperationalStateValue.Docked },
+  { operationalStateId: RvcOperationalStateValue.EmptyingDustBin },
+  { operationalStateId: RvcOperationalStateValue.CleaningMop },
 ];
 
 const suctionLevels: Record<MovaSuctionLevelName, MovaFanSpeed> = {
@@ -150,6 +154,8 @@ const operationalStateNames = new Map<number, string>([
   [RvcOperationalStateValue.SeekingCharger, 'SeekingCharger'],
   [RvcOperationalStateValue.Charging, 'Charging'],
   [RvcOperationalStateValue.Docked, 'Docked'],
+  [RvcOperationalStateValue.EmptyingDustBin, 'EmptyingDustBin'],
+  [RvcOperationalStateValue.CleaningMop, 'CleaningMop'],
 ]);
 
 const runModeNames = new Map<number, string>([

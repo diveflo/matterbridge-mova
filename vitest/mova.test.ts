@@ -631,8 +631,8 @@ describe('MOVA robotic vacuum endpoint', () => {
             [10, { status: 3, chargingState: 5, autoEmptyStatus: 3 }, 64],
             [11, { state: 28 }, 64],
             [84, { chargingState: 1 }, 64],
-            [86, { state: 6, status: 6, autoEmptyStatus: 1 }, 65],
-            [90, { state: 22 }, 65],
+            [86, { state: 6, status: 6, autoEmptyStatus: 1 }, 67],
+            [90, { state: 22 }, 67],
             [106, { status: 18, autoEmptyStatus: 3 }, 1],
           ];
     for (const [seconds, patch, op] of transitions) {
@@ -653,10 +653,98 @@ describe('MOVA robotic vacuum endpoint', () => {
     await report({ state: 5 });
     await report({ taskStatus: 0 });
     await report({ status: 6, state: 6, chargingState: 1, autoEmptyStatus: 1 });
+    expect(state()).toMatchObject({ run: 1, op: 67 });
     registered.updateRoomCleaningResult({ startedAt: Math.floor(start / 1000) * 1000, outcome: 1, blocked: [] });
     await vi.waitFor(() => expect(areas().progress.map((entry) => entry.status)).toEqual([3, 3]));
     expect(completion).toHaveBeenCalledOnce();
     expect(completion.mock.calls[0][0]).toMatchObject({ totalOperationalTime: 600, pausedTime: interruption === 'resume' ? 34 : 0 });
+  });
+
+  it('confirms a single-room start during the initial wash without inferring an active room', async () => {
+    const { registered, run, select, state, areas } = await createRegisteredVacuum();
+    await select([12]);
+    await run(2);
+    const washing = status({ state: 9, status: 18, taskStatus: 3, selfWashBaseStatus: 1 });
+    await registered.updateStatus(washing);
+    registered.updateRooms([], { receivedAt: Date.now(), currentArea: 11 });
+    expect(registered.startConfirmationDeadline).toBeUndefined();
+    expect(state()).toMatchObject({ run: 2, op: 68 });
+    await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: null, progress: [{ areaId: 12, status: 0 }] }));
+    await registered.updateStatus({ ...washing, state: 7, selfWashBaseStatus: 0 });
+    await vi.waitFor(() => expect(areas()).toMatchObject({ currentArea: 12, progress: [{ areaId: 12, status: 1 }] }));
+  });
+
+  it('tracks one S70 mop cycle through preparation, two wash trips and a delayed result during the final wash', async () => {
+    const roomList = [1, 2, 3, 4].map((id) => ({ id, name: 'Room ' + id }));
+    const { registered, endpoint, state, areas } = await createRegisteredVacuum({ roomList });
+    expect(endpoint.stateOf(Ops).operationalStateList).toEqual(expect.arrayContaining([{ operationalStateId: 67 }, { operationalStateId: 68 }]));
+    const completion = vi.fn();
+    endpoint.eventsOf(Ops).operationCompletion.on(completion);
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    let sample = status({ state: 7, status: 18, taskStatus: 3, chargingState: 1, selfWashBaseStatus: 0 });
+    const report = async (seconds: number, patch: Partial<DeviceStatus>) => {
+      clock.mockReturnValue(start + seconds * 1000);
+      sample = { ...sample, ...patch };
+      await registered.updateStatus(sample);
+    };
+    const position = (currentArea: number, completed?: number[], pending?: number[]) => registered.updateRooms([], { receivedAt: Date.now(), currentArea, completed, pending });
+    const progress = () => areas().progress.map((entry) => entry.status);
+
+    await report(0, {});
+    position(4);
+    await vi.waitFor(() => expect(areas().currentArea).toBe(4));
+    await report(1, { selfWashBaseStatus: 1 });
+    expect(state()).toMatchObject({ run: 2, op: 68 });
+    await report(2, { state: 9 });
+    position(4);
+    expect(state()).toMatchObject({ run: 2, op: 68 });
+    await vi.waitFor(() => expect(areas().currentArea).toBeNull());
+    await report(218, { state: 7, selfWashBaseStatus: 0, chargingState: 2 });
+    position(1, [], [1, 2, 3]);
+    await vi.waitFor(() => expect(progress()).toEqual([1, 0, 0]));
+
+    for (const [returning, arrival, departure, completed, pending] of [
+      [916, 978, 1233, [1], [2, 3]],
+      [1850, 1922, 2177, [1, 3], [2]],
+    ] as const) {
+      // The first return packet also contains the just-completed room's map.
+      const back = report(returning, { status: 3, chargingState: 5, selfWashBaseStatus: 3 });
+      position(4, [...completed], [...pending]);
+      await back;
+      expect(state()).toMatchObject({ run: 2, op: 64 });
+      const expected = completed.length === 1 ? [3, 0, 0] : [3, 0, 3];
+      await vi.waitFor(() => expect(progress()).toEqual(expected));
+      await report(returning + 1, { state: 10 });
+      await report(arrival, { status: 6, chargingState: 1, selfWashBaseStatus: 0 });
+      await report(arrival + 1, { state: 6, selfWashBaseStatus: 1 });
+      await report(arrival + 2, { state: 9 });
+      await report(arrival + 10, { state: 20, selfWashBaseStatus: 5 });
+      expect(state()).toMatchObject({ run: 2, op: 68 });
+      await report(arrival + 16, { state: 9, selfWashBaseStatus: 1 });
+      position(4);
+      expect(areas()).toMatchObject({ selectedAreas: [1, 2, 3], currentArea: null });
+      expect(progress()).toEqual(expected);
+      expect(completion).not.toHaveBeenCalled();
+      await report(departure, { state: 7, status: 18, selfWashBaseStatus: 0, chargingState: 2 });
+      expect(state()).toMatchObject({ run: 2, op: 1 });
+      position(completed.length === 1 ? 3 : 2);
+      await vi.waitFor(() => expect(progress()).toEqual(completed.length === 1 ? [3, 0, 1] : [3, 1, 3]));
+    }
+
+    await report(2698, { status: 3, state: 5, chargingState: 5 });
+    expect(state()).toMatchObject({ run: 1, op: 64 });
+    await report(2800, { taskStatus: 0, status: 6, chargingState: 1, state: 9, selfWashBaseStatus: 1 });
+    expect(state()).toMatchObject({ run: 1, op: 68 });
+    registered.updateRoomCleaningResult({ startedAt: Math.floor(start / 1000) * 1000, outcome: 1, blocked: [] });
+    await vi.waitFor(() => expect(progress()).toEqual([3, 3, 3]));
+    await report(3057, { state: 6, selfWashBaseStatus: 0 });
+    await report(3060, { selfWashBaseStatus: 2 });
+    await report(3061, { state: 8 });
+    expect(state()).toMatchObject({ run: 1, op: 65 });
+    expect(areas()).toMatchObject({ selectedAreas: [], currentArea: null });
+    expect(completion).toHaveBeenCalledOnce();
+    expect(completion.mock.calls[0][0]).toMatchObject({ totalOperationalTime: 2698, pausedTime: 0 });
   });
 
   it('keeps a cancelled room skipped through standby and arrival without starting phantom jobs', async () => {
@@ -675,9 +763,9 @@ describe('MOVA robotic vacuum endpoint', () => {
       [2, 17, 0, 2, 0],
       [5, 3, 0, 5, 64],
       [5, 3, 0, 1, 64],
-      [5, 6, 0, 1, 65],
-      [6, 6, 0, 1, 65],
-      [22, 6, 0, 1, 65],
+      [5, 6, 0, 1, 67],
+      [6, 6, 0, 1, 67],
+      [22, 6, 0, 1, 67],
     ]) {
       await registered.updateStatus(status({ state: physical, status: activity, taskStatus, chargingState, autoEmptyStatus: activity === 6 ? 1 : 0 }));
       expect(state()).toMatchObject({ run: 1, op });
