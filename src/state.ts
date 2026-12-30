@@ -8,11 +8,18 @@ import { getOperationalErrorFromMova, RvcOperationalErrorId } from './constants.
 import { BatChargeState, RvcOperationalStateValue as Op, RvcRunModeValue as Run } from './rvcModes.js';
 import { type DeviceStatus, MovaState as State, MovaStatus as Status } from './types.js';
 
-export type CyclePhase = 'cleaning' | 'mapping' | 'paused' | 'dockBreak' | 'returning' | 'idle' | 'failed' | 'unknown';
+export type CyclePhase = 'preparing' | 'cleaning' | 'mapping' | 'paused' | 'dockBreak' | 'returning' | 'idle' | 'failed' | 'unknown';
 
-// 3.2, 4.7 and 15.5 are separate numeric namespaces.
+// An initial wash confirms Start and counts towards the cycle, but no room is operating yet.
+export function isCleaningPhase(phase: CyclePhase): boolean {
+  return phase === 'cleaning' || phase === 'preparing';
+}
+
+// 3.2, 4.7, 4.25 and 15.5 are separate numeric namespaces.
 const Power = { Charging: 1, Discharging: 2, Complete: 3, Returning: 5 } as const;
 const Task = { Completed: 0, Auto: 1, Zone: 2, Segment: 3, Spot: 4 } as const;
+// CleanAddWater occurs briefly during a wash. It does not identify which tank receives water.
+const WashBase = { Washing: 1, Drying: 2, Returning: 3, CleanAddWater: 5 } as const;
 const AutoEmpty = { Active: 1, Returning: 3 } as const;
 const cleaningTasks = new Set<number>([Task.Auto, Task.Zone, Task.Segment, Task.Spot]);
 
@@ -76,28 +83,32 @@ function activity({ state, status, chargingState }: DeviceStatus) {
 function batteryState(op: number, battery: number, chargingState?: number) {
   // A partial MQTT report can carry a placeholder 0%. Motion still proves we left the dock.
   if (!battery && op !== Op.Running && op !== Op.SeekingCharger) return undefined;
-  if (battery >= 100 && (op === Op.Charging || op === Op.Docked)) return BatChargeState.IsAtFullCharge;
-  if (op === Op.Charging && chargingState !== Power.Complete) return BatChargeState.IsCharging;
+  const servicingDock = op === Op.CleaningMop || op === Op.EmptyingDustBin;
+  if (battery >= 100 && (op === Op.Charging || op === Op.Docked || servicingDock)) return BatChargeState.IsAtFullCharge;
+  if ((op === Op.Charging && chargingState !== Power.Complete) || (servicingDock && chargingState === Power.Charging)) return BatChargeState.IsCharging;
   return BatChargeState.IsNotCharging;
 }
 
 export function resolveState(report: DeviceStatus) {
-  const { state, battery, taskStatus, autoEmptyStatus, cleaningPaused, chargingState } = report;
+  const { state, battery, taskStatus, autoEmptyStatus, selfWashBaseStatus: wash, cleaningPaused, chargingState } = report;
   const fault = state === State.Error || report.status === Status.Error;
   const error = getOperationalErrorFromMova(report.errorCode) ?? (fault ? RvcOperationalErrorId.UnableToCompleteOperation : null);
   const current = activity(report);
-  const stationActive = drying.has(state) || servicing.has(state) || emptying.has(state) || state === State.StationCleaning || autoEmptyStatus === AutoEmpty.Active;
-  // 4.7 remains open on the final trip too. Only the intermediate trip
-  // announces a return for dust collection (15.5 = 3), then emptying (1).
+  const washing = wash === WashBase.Washing || wash === WashBase.CleanAddWater;
+  const mopDrying = wash === WashBase.Drying || state === State.Drying;
+  const collectingDust = autoEmptyStatus === AutoEmpty.Active || (autoEmptyStatus === undefined && emptying.has(state));
+  const stationActive = washing || wash === WashBase.Drying || drying.has(state) || servicing.has(state) || collectingDust || state === State.StationCleaning;
+  // 4.7 remains open on the final trip too. The station signals an intermediate
+  // return in the first BackHome packet, before 2.1 changes to ReturningToWash.
   const cleaningTask = taskStatus !== undefined && cleaningTasks.has(taskStatus);
   const stationBreak =
     cleaningPaused === 1 ||
     (taskStatus !== Task.Completed && (movingToStation.has(state) || servicing.has(state))) ||
-    (cleaningTask && (autoEmptyStatus === AutoEmpty.Returning || autoEmptyStatus === AutoEmpty.Active || emptying.has(state)));
+    (cleaningTask && (wash === WashBase.Returning || washing || autoEmptyStatus === AutoEmpty.Returning || collectingDust));
 
   function result(phase: CyclePhase, op: number, run: number | undefined) {
     const charge = batteryState(op, battery, chargingState);
-    const active = stationActive || phase === 'cleaning' || phase === 'mapping' || phase === 'returning' || phase === 'dockBreak' || phase === 'paused';
+    const active = stationActive || isCleaningPhase(phase) || phase === 'mapping' || phase === 'returning' || phase === 'dockBreak' || phase === 'paused';
     return { phase, op, run, error, charge, active };
   }
 
@@ -108,7 +119,8 @@ export function resolveState(report: DeviceStatus) {
   }
   switch (current) {
     case 'cleaning':
-      return result('cleaning', Op.Running, Run.Cleaning);
+      // During the initial roller wash 4.1 already reports segment cleaning.
+      return washing ? result('preparing', Op.CleaningMop, Run.Cleaning) : result('cleaning', Op.Running, Run.Cleaning);
     case 'mapping':
       return result('mapping', Op.Running, Run.Mapping);
     case 'paused':
@@ -117,7 +129,10 @@ export function resolveState(report: DeviceStatus) {
       return stationBreak ? result('dockBreak', Op.SeekingCharger, undefined) : result('returning', Op.SeekingCharger, Run.Idle);
     case 'charging':
     case 'docked': {
-      const op = current === 'charging' ? Op.Charging : Op.Docked;
+      let op: number = current === 'charging' ? Op.Charging : Op.Docked;
+      if (washing || (wash === undefined && (state === State.Washing || state === State.CleanAddWater))) op = Op.CleaningMop;
+      else if (collectingDust) op = Op.EmptyingDustBin;
+      else if (mopDrying && chargingState !== undefined) op = chargingState === Power.Charging ? Op.Charging : Op.Docked;
       return stationBreak ? result('dockBreak', op, undefined) : result('idle', op, Run.Idle);
     }
     case 'stopped':

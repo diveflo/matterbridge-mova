@@ -43,7 +43,7 @@ import {
   MOVA_STATUS_VALUES,
   isSupportedModel,
 } from './constants.js';
-import { resolveState } from './state.js';
+import { isCleaningPhase, resolveState } from './state.js';
 import { RvcOperationalStateValue as Op } from './rvcModes.js';
 import { parseRoomCleaningResult } from './cleaningResult.js';
 import { startMqttConnection } from './mqttConnection.js';
@@ -970,7 +970,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startClean.siid, MIOT_ACTIONS.startClean.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, ({ phase }) => phase === 'cleaning');
+        return this.confirmCommandSuccess(did, ({ phase }) => isCleaningPhase(phase));
       }
       return true;
     } catch (error) {
@@ -1030,7 +1030,7 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startClean.siid, MIOT_ACTIONS.startClean.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, ({ phase }) => phase === 'cleaning');
+        return this.confirmCommandSuccess(did, ({ phase }) => isCleaningPhase(phase));
       }
       return true;
     } catch (error) {
@@ -1050,7 +1050,10 @@ export class MovaCloudProtocol {
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.charge.siid, MIOT_ACTIONS.charge.aiid, []]);
 
       if (confirm) {
-        return this.confirmCommandSuccess(did, ({ op }) => op === Op.SeekingCharger || op === Op.Charging || op === Op.Docked);
+        return this.confirmCommandSuccess(
+          did,
+          ({ op }) => op === Op.SeekingCharger || op === Op.Charging || op === Op.Docked || op === Op.CleaningMop || op === Op.EmptyingDustBin,
+        );
       }
       return true;
     } catch (error) {
