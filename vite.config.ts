@@ -19,6 +19,7 @@ export default defineConfig({
       include: [
         'src/cleaningResult.ts',
         'src/constants.ts',
+        'src/diagnostics.ts',
         'src/mapParser.ts',
         'src/mapStorage.ts',
         'src/miot.ts',

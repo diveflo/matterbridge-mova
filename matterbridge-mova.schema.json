@@ -36,6 +36,11 @@
       "enum": ["vac-mop", "vac-then-mop"],
       "default": "vac-mop"
     },
+    "diagnostics": {
+      "description": "Log MOVA property changes, room IDs, commands and Matter transitions at info level with [MOVA-DIAG]. Enable temporarily for troubleshooting.",
+      "type": "boolean",
+      "default": false
+    },
     "unregisterOnShutdown": {
       "description": "Unregister devices when plugin shuts down (development only)",
       "type": "boolean",

@@ -123,6 +123,90 @@ describe('MOVA cloud response parsing', () => {
     expect(send.mock.calls[0][2]).toHaveLength(addresses.length);
   });
 
+  it('extends one poll only when enabled and traces numeric changes independently of the status cache', async () => {
+    const log = createLog();
+    const cloud = new MovaCloudProtocol(log as never, true);
+    const trace = () => log.info.mock.calls.map(([line]) => line as string).filter((line) => line.startsWith('[MOVA-DIAG]'));
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const result = [prop(2, 1, 13), prop(4, 1, 14), prop(4, 7, 0), prop(4, 17, 0), prop(4, 58, 0), prop(28, 1, 16), prop(4, 35, 101), prop(4, 41, 99001, -1)];
+    const send = vi.fn().mockResolvedValue({ result });
+    (cloud as any).sendCloudCommand = send;
+    const initial = await cloud.getDeviceProperties('private-device');
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][2]).toEqual([...Object.values(MIOT_PROPERTIES), ...[35, 41, 58, 63, 64].map((piid) => ({ siid: 4, piid })), { siid: 28, piid: 1 }]);
+    expect(initial).toMatchObject({ state: 13, status: 14, taskStatus: 0 });
+    expect(initial).not.toHaveProperty('wetness');
+    expect(trace()[0]).toContain('#1 +0.000s POLL 2.1=13 4.1=14 4.7=0 4.17=0 4.58=0 28.1=16 4.35=101 4.41=error(-1)');
+    expect(trace()[0]).toContain('4.63=missing');
+    await cloud.getDeviceProperties('private-device');
+    expect(trace()).toHaveLength(1);
+    const mqtt = (params: unknown[], did = 'private-device') => (cloud as any).handleMqttMessage(did, '', JSON.stringify({ data: { method: 'properties_changed', params } }));
+    const callback = vi.fn();
+    cloud.onDeviceStatus('private-device', callback);
+    clock.mockReturnValue(3894);
+    mqtt([{ siid: 4, piid: 63, value: 44 }, prop(4, 41, 0)]);
+    expect(trace()[1]).toBe('[MOVA-DIAG] #1 +3.794s MQTT 4.63=44 4.41=0');
+    expect(callback).not.toHaveBeenCalled();
+    mqtt([prop(4, 63, 44), prop(4, 7, 3), prop(4, 17, 2)]);
+    expect(trace()[2]).toMatch(/MQTT 4.7=3 4.17=2$/);
+    expect(callback).toHaveBeenCalledWith(expect.objectContaining({ state: 13, taskStatus: 3, cleaningPaused: 0 }));
+    mqtt([prop(4, 7, 3)]);
+    mqtt([prop(4, 7, 3)], 'second-device');
+    expect(trace()).toHaveLength(4);
+    expect(trace()[3]).toBe('[MOVA-DIAG] #2 +0.000s MQTT 4.7=3');
+    expect(trace().join(' ')).not.toMatch(/private-device|second-device|99001/);
+  });
+
+  it('captures station visits even when only experimental fields change, without adding reads or publishing extra status', () => {
+    const log = createLog();
+    const cloud = new MovaCloudProtocol(log as never, true);
+    const callback = vi.fn();
+    cloud.onDeviceStatus('robot', callback);
+    const send = vi.fn();
+    (cloud as any).sendCloudCommand = send;
+    const push = (...params: unknown[]) => (cloud as any).handleMqttMessage('robot', '', JSON.stringify({ params }));
+    push(prop(2, 1, 1), prop(4, 1, 18), prop(4, 25, 0), prop(4, 7, 3));
+    push(prop(4, 25, 1), prop(4, 7, 33));
+    push(prop(4, 25, 0), prop(4, 7, 3));
+    push(prop(4, 7, 0), prop(15, 5, 1));
+    push(prop(4, 64, 10));
+    push(prop(4, 64, 10));
+    expect(log.info.mock.calls.map(([line]) => line.split(' MQTT ')[1])).toEqual(['2.1=1 4.1=18 4.25=0 4.7=3', '4.25=1 4.7=33', '4.25=0 4.7=3', '4.7=0 15.5=1', '4.64=10']);
+    expect(callback).toHaveBeenCalledTimes(4);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('excludes payload text, other devices, non-allowlisted fields, map paths and historical event arguments', async () => {
+    const log = createLog();
+    const cloud = new MovaCloudProtocol(log as never, true);
+    const handle = (data: unknown) => (cloud as any).handleMqttMessage('private-robot', 'private-topic', JSON.stringify({ data }));
+    handle({ method: 'event_occured', params: [prop(4, 7, 99001)] });
+    handle({ params: [prop(4, 18, 'private-text'), prop(99, 99, 99002), { ...prop(2, 1, 99003), did: 'other' }, prop(4, 23, { data: 'private' }), prop(4, 17, true)] });
+    handle({ result: [prop(4, 58, 2), prop(6, 3, 'private-path'), prop(28, 1, 'private-setting'), { ...prop(4, 35, 99004), error: 'private' }] });
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce([null, { siid: 4, piid: 7, value: 99005 }])
+      .mockRejectedValueOnce(new Error('private-failure'));
+    (cloud as any).sendCloudCommand = send;
+    await cloud.getDeviceProperties('private-robot');
+    await cloud.getDeviceProperties('private-robot');
+    const lines = log.info.mock.calls
+      .map(([line]) => line as string)
+      .filter((line) => line.startsWith('[MOVA-DIAG]'))
+      .join('\n');
+    expect(lines).toContain('MQTT 4.23=invalid 4.17=true');
+    expect(lines).toContain('MQTT-RESULT 4.58=2 28.1=invalid 4.35=error');
+    expect(lines).toContain('4.7=no-code');
+    expect(lines).toContain('POLL read=failed');
+    expect(lines).not.toMatch(/private|9900|99.99|6.3=|4.18=/);
+    send.mockResolvedValueOnce([prop(4, 7, 0)]);
+    await cloud.getDeviceProperties('private-robot');
+    expect(log.info).toHaveBeenCalledWith(expect.stringContaining('4.7=0 read=ok'));
+    await cloud.disconnect();
+    handle({ params: [prop(4, 7, 0)] });
+    expect(log.info).toHaveBeenLastCalledWith(expect.stringContaining('MQTT 4.7=0'));
+  });
+
   it('ignores failed property entries and falls back to safe defaults', async () => {
     const cloud = createCloud();
     (cloud as any).sendCloudCommand = vi.fn(async () => [

@@ -43,7 +43,10 @@ const mocks = vi.hoisted(() => {
     public onRoomCleaningResult = vi.fn();
     public disconnect = vi.fn(async () => {});
 
-    constructor() {
+    constructor(
+      _log: unknown,
+      readonly diagnostics: boolean,
+    ) {
       cloudInstances.push(this);
     }
   }
@@ -142,6 +145,12 @@ describe('MOVA platform lifecycle', () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('enables diagnostics only for an explicit boolean opt-in', () => {
+    expect(createPlatform().cloud.diagnostics).toBe(false);
+    expect(createPlatform({ diagnostics: 'true' }).cloud.diagnostics).toBe(false);
+    expect(createPlatform({ diagnostics: true }).cloud.diagnostics).toBe(true);
   });
 
   it('clamps too-low refresh intervals and validates the Matterbridge version', () => {

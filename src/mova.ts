@@ -86,6 +86,7 @@ export async function discoverAndRegisterDevices(
   initialStatus: DeviceStatus | null,
 ): Promise<MovaVacuumDevice | null> {
   const { log } = platform;
+  const trace = cloud.diagnostics?.forDevice(device.did);
   const suctionLevel = configuredSuctionLevel(platform.config.suctionLevel);
   const vacuumAndMopMode = configuredVacuumAndMopMode(platform.config.vacuumAndMopMode);
   const initialCleanMode = initialStatus
@@ -161,13 +162,18 @@ export async function discoverAndRegisterDevices(
       });
   }
 
-  async function send(description: string, command: () => Promise<boolean>): Promise<boolean> {
+  async function send(description: 'Start' | 'Pause' | 'Resume' | 'Stop' | 'GoHome', command: () => Promise<boolean>, details = ''): Promise<boolean> {
+    trace?.event('CMD', description + details);
     try {
-      if (await command()) return true;
+      if (await command()) {
+        trace?.event('ACK', description);
+        return true;
+      }
       log.warn(`${description} failed for ${device.name}`);
     } catch (error) {
       log.error(`${description} failed for ${device.name}: ${error}`);
     }
+    trace?.event('FAILED', description);
     return false;
   }
 
@@ -217,7 +223,11 @@ export async function discoverAndRegisterDevices(
       const beforeMap = latestMap;
       const startedAt = Date.now();
       tx.onFinalize(refresh);
-      const started = await send('Start', () => (wholeHome ? cloud.startCleaning(device.did, movaMode, fan) : cloud.cleanRooms(device.did, targetAreas, 1, movaMode, fan)));
+      const started = await send(
+        'Start',
+        () => (wholeHome ? cloud.startCleaning(device.did, movaMode, fan) : cloud.cleanRooms(device.did, targetAreas, 1, movaMode, fan)),
+        trace && ` rooms=${wholeHome ? 'all' : JSON.stringify(targetAreas)} mode=${movaMode} fan=${fan}`,
+      );
       if (!started) return { status: ModeStatus.GenericFailure, statusText: 'MOVA command failed' };
 
       const result = await super.changeToMode(request);
@@ -372,12 +382,16 @@ export async function discoverAndRegisterDevices(
 
   function updateRoomCleaningResult(result: RoomCleaningResult): void {
     const report = roomProgress.applyResult(result);
+    trace?.event('RESULT', `outcome=${result.outcome} blocked=[${result.blocked.join(',')}] applied=${!!report}`);
     if (report) log.info(`Room cleaning result for ${device.name}: outcome=${result.outcome}`);
     publishAreas(report);
   }
 
   function updateRooms(newRooms: RoomInfo[], tracking?: RoomTracking): void {
-    if (tracking) latestMap = tracking;
+    if (tracking) {
+      trace?.map(tracking);
+      latestMap = tracking;
+    }
     if (!newRooms.length) {
       if (tracking) publishAreas(roomProgress.observeMap(tracking));
       return;
@@ -408,6 +422,40 @@ export async function discoverAndRegisterDevices(
 
   try {
     await platform.registerDevice(rvc);
+    if (trace) {
+      // Observe committed attributes, including command changes before the next MOVA report.
+      const run = rvc.eventsOf(RunModeServer);
+      const ops = rvc.eventsOf(OperationalServer);
+      const clean = rvc.eventsOf(CleanModeServer);
+      const areas = rvc.eventsOf(MatterbridgeServiceAreaServer);
+      const battery = rvc.eventsOf(Battery);
+      const snapshot = () => {
+        const state = rvc.stateOf(OperationalServer);
+        const area = rvc.stateOf(MatterbridgeServiceAreaServer);
+        trace.changes('MATTER', {
+          run: runModeName(rvc.stateOf(RunModeServer).currentMode),
+          op: operationalStateName(state.operationalState),
+          error: state.operationalError.errorStateId,
+          clean: rvc.stateOf(CleanModeServer).currentMode,
+          charge: rvc.stateOf(Battery).batChargeState,
+          selected: `[${area.selectedAreas.join(',')}]`,
+          area: area.currentArea,
+          progress: `[${area.progress?.map((entry) => `${entry.areaId}:${entry.status}`).join(',') ?? ''}]`,
+        });
+      };
+      run.currentMode$Changed.on(snapshot);
+      ops.operationalState$Changed.on(snapshot);
+      ops.operationalError$Changed.on(snapshot);
+      clean.currentMode$Changed.on(snapshot);
+      battery.batChargeState$Changed.on(snapshot);
+      areas.selectedAreas$Changed.on(snapshot);
+      areas.currentArea$Changed?.on(snapshot);
+      areas.progress$Changed.on(snapshot);
+      ops.operationCompletion.on(({ completionErrorCode, totalOperationalTime, pausedTime }) => {
+        trace.event('COMPLETE', `error=${completionErrorCode} totalSeconds=${totalOperationalTime} pausedSeconds=${pausedTime}`);
+      });
+      snapshot();
+    }
     // This event fires for successful SelectAreas only, including an explicit clear.
     rvc.subscribeCommand(MatterbridgeServiceAreaServer, 'selectAreas', () => {
       roomProgress.selectionChanged();
