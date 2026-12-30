@@ -87,7 +87,7 @@ export async function discoverAndRegisterDevices(
   const suctionLevel = configuredSuctionLevel(platform.config.suctionLevel);
   const vacuumAndMopMode = configuredVacuumAndMopMode(platform.config.vacuumAndMopMode);
   const initialCleanMode = initialStatus
-    ? movaToRvcCleanMode(initialStatus.cleaningMode ?? MovaCleaningMode.SweepingAndMopping, initialStatus.fanSpeed)
+    ? movaToRvcCleanMode(initialStatus.cleaningMode ?? MovaCleaningMode.VacuumOnly, initialStatus.fanSpeed)
     : defaultRvcCleanMode(suctionLevel);
 
   log.info(`Creating Matter RVC device for ${device.name} (${device.model})`);

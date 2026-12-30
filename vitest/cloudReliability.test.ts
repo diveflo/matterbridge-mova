@@ -36,8 +36,35 @@ describe('device acknowledgments', () => {
       .mockResolvedValueOnce(reply([{ did, siid: 4, piid: 23, code: 0 }]))
       .mockResolvedValueOnce(reply([{ did, siid: 4, piid: 4, code: 0 }], 2))
       .mockResolvedValueOnce(reply({ did, siid: 4, aiid: 1, out: [], code: 0 }, 3));
-    expect(await cloud.cleanRooms(did, [2, 3], 1, MovaCleaningMode.Mopping, MovaFanSpeed.Standard)).toBe(true);
+    expect(await cloud.cleanRooms(did, [2, 3], 1, MovaCleaningMode.MopOnly, MovaFanSpeed.Standard)).toBe(true);
     expect(fetch).toHaveBeenCalledTimes(3);
+    const commands = fetch.mock.calls.map(([, options]) => JSON.parse(String(options?.body)).data);
+    expect(commands).toEqual([
+      { did, id: 1, method: 'set_properties', params: [{ did, siid: 4, piid: 23, value: 1 }] },
+      { did, id: 2, method: 'set_properties', params: [{ did, siid: 4, piid: 4, value: 1 }] },
+      {
+        did,
+        id: 3,
+        method: 'action',
+        params: {
+          did,
+          siid: 4,
+          aiid: 1,
+          in: [
+            { piid: 1, value: 18 },
+            {
+              piid: 10,
+              value: JSON.stringify({
+                selects: [
+                  [2, 1, 1, 2, 1],
+                  [3, 1, 1, 2, 2],
+                ],
+              }),
+            },
+          ],
+        },
+      },
+    ]);
   });
   it.each([
     { result: { code: -1 } },
@@ -58,14 +85,14 @@ describe('device acknowledgments', () => {
     async ({ result }) => {
       const { cloud, fetch } = await loggedIn();
       fetch.mockResolvedValueOnce(reply(result));
-      expect(await cloud.startCleaning(did, MovaCleaningMode.Mopping)).toBe(false);
+      expect(await cloud.startCleaning(did, MovaCleaningMode.MopOnly)).toBe(false);
       expect(fetch).toHaveBeenCalledOnce();
     },
   );
   it('does not start room cleaning when only the suction write fails', async () => {
     const { cloud, fetch } = await loggedIn();
     fetch.mockResolvedValueOnce(Response.json({ code: 0, data: [{ siid: 4, piid: 23, code: 0 }] })).mockResolvedValueOnce(reply([{ siid: 4, piid: 4, code: -1 }], 2));
-    expect(await cloud.cleanRooms(did, [1], 1, MovaCleaningMode.Sweeping, MovaFanSpeed.Standard)).toBe(false);
+    expect(await cloud.cleanRooms(did, [1], 1, MovaCleaningMode.VacuumAndMop, MovaFanSpeed.Standard)).toBe(false);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
   it('requires an acknowledgment for every property, in any order', async () => {

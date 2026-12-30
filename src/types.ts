@@ -202,13 +202,12 @@ export enum MovaWaterFlow {
   High = 3,
 }
 
-// Cleaning mode raw values (siid=4 piid=23).
-// On the tested MOVA S70 Roller firmware, raw 2 behaves as vacuum-only and raw 0 behaves as vacuum+mop.
+// S70 Roller cleaning mode (4.23). These codes are independent of physical state (2.1).
 export enum MovaCleaningMode {
-  Sweeping = 0,
-  Mopping = 1,
-  SweepingAndMopping = 2,
-  MoppingAfterSweeping = 3,
+  VacuumAndMop = 0,
+  MopOnly = 1,
+  VacuumOnly = 2,
+  VacuumThenMop = 3,
 }
 
 export enum MovaErrorCode {

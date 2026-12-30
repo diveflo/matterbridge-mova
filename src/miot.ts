@@ -1,11 +1,11 @@
 /**
- * MIOT device replies and partial status reports.
+ * MIOT command encoding, device replies and partial status reports.
  *
  * @file miot.ts
  * @license Apache-2.0
  */
 
-import { MIOT_PROPERTIES } from './constants.js';
+import { MIOT_ACTION_PARAMS, MIOT_PROPERTIES, MOVA_STATUS_VALUES } from './constants.js';
 import { type DeviceStatus, type MiotProperty, MovaCleaningMode, MovaErrorCode, MovaFanSpeed, MovaState, MovaStatus, MovaWaterFlow } from './types.js';
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -14,6 +14,27 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function matchesDevice(result: Record<string, unknown>, did: string): boolean {
   return result.did === undefined || String(result.did) === did;
+}
+
+// The cloud expects the same device and request IDs on the envelope and the nested RPC.
+export function buildCommandRequest(did: string, id: number, method: string, params: unknown[]) {
+  let payload: unknown = params;
+  if (method === 'action' && params.length >= 2) {
+    payload = { did, siid: params[0], aiid: params[1], in: params[2] || [] };
+  } else if (method === 'set_properties') {
+    payload = (params as MiotProperty[]).map(({ siid, piid, value }) => ({ did, siid, piid, value }));
+  }
+  return { did, id, data: { did, id, method, params: payload } };
+}
+
+export function roomCleaningPayload(roomIds: number[], repeat: number, mode: MovaCleaningMode, suction: MovaFanSpeed) {
+  // The room command takes a coarse water level. Roller wetness (28.1) is a separate setting.
+  const water = mode === MovaCleaningMode.VacuumOnly ? 0 : MovaWaterFlow.Medium;
+  const selects = roomIds.map((id, index) => [id, repeat, suction, water, index + 1]);
+  return [
+    { piid: MIOT_ACTION_PARAMS.status, value: MOVA_STATUS_VALUES.segmentCleaning },
+    { piid: MIOT_ACTION_PARAMS.cleaningProperties, value: JSON.stringify({ selects }) },
+  ];
 }
 
 // The cloud code only acknowledges the RPC. The S70 reports the device outcome
@@ -69,7 +90,7 @@ export function mergeStatus(did: string, input: unknown, source: 'mqtt' | 'poll'
     battery: read(MIOT_PROPERTIES.batteryLevel, 100) ?? cached?.battery ?? 0,
     fanSpeed: read(MIOT_PROPERTIES.suctionLevel, MovaFanSpeed.Max) ?? cached?.fanSpeed ?? MovaFanSpeed.Standard,
     waterFlow: read(MIOT_PROPERTIES.waterFlow, MovaWaterFlow.High, MovaWaterFlow.Low) ?? cached?.waterFlow ?? MovaWaterFlow.Medium,
-    cleaningMode: read(MIOT_PROPERTIES.cleaningMode, MovaCleaningMode.MoppingAfterSweeping) ?? cached?.cleaningMode,
+    cleaningMode: read(MIOT_PROPERTIES.cleaningMode, MovaCleaningMode.VacuumThenMop) ?? cached?.cleaningMode,
     errorCode: read(MIOT_PROPERTIES.deviceFault) ?? cached?.errorCode ?? MovaErrorCode.None,
     chargingState: read(MIOT_PROPERTIES.chargingState) ?? cached?.chargingState,
     taskStatus: read(MIOT_PROPERTIES.taskStatus) ?? cached?.taskStatus,
