@@ -51,7 +51,7 @@ function status(overrides: Partial<DeviceStatus> = {}): DeviceStatus {
     battery: 87,
     fanSpeed: MovaFanSpeed.Standard,
     waterFlow: MovaWaterFlow.Medium,
-    cleaningMode: MovaCleaningMode.SweepingAndMopping,
+    cleaningMode: MovaCleaningMode.VacuumOnly,
     errorCode: MovaErrorCode.None,
     ...overrides,
   };
@@ -265,7 +265,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await clean(7);
     await run(2);
 
-    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.MoppingAfterSweeping, MovaFanSpeed.Max);
+    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.VacuumThenMop, MovaFanSpeed.Max);
     expect(cloud.cleanRooms).not.toHaveBeenCalled();
     expect(refreshAfterCommand).toHaveBeenCalledExactlyOnceWith(movaDevice.did);
   });
@@ -288,7 +288,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await clean(3);
     await run(2);
 
-    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Max);
+    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.VacuumOnly, MovaFanSpeed.Max);
   });
 
   it('rejects unsupported modes and app-only mapping without starting an operation', async () => {
@@ -354,7 +354,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     expect(refreshAfterCommand).toHaveBeenCalledOnce();
     registered.updateStatus(status());
     expect((await run(2)).status).toBe(ModeStatus.Success);
-    expect(cloud.startCleaning).toHaveBeenLastCalledWith(movaDevice.did, MovaCleaningMode.Mopping, MovaFanSpeed.Standard);
+    expect(cloud.startCleaning).toHaveBeenLastCalledWith(movaDevice.did, MovaCleaningMode.MopOnly, MovaFanSpeed.Standard);
     registered.updateStatus(status({ state: 1, status: 18 }));
     await vi.waitFor(() => expect(state().clean).toBe(1));
   });
@@ -418,7 +418,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await select([12]);
     await run(2);
 
-    expect(cloud.cleanRooms).toHaveBeenCalledWith(movaDevice.did, [12], 1, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Standard);
+    expect(cloud.cleanRooms).toHaveBeenCalledWith(movaDevice.did, [12], 1, MovaCleaningMode.VacuumOnly, MovaFanSpeed.Standard);
     expect(cloud.startCleaning).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(areas().selectedAreas).toEqual([12]));
     await vi.waitFor(() => expect(areas().progress).toEqual([{ areaId: 12, status: 0, totalOperationalTime: null }]));
@@ -433,7 +433,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await select([12, 11]);
     await run(2);
 
-    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Standard);
+    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.VacuumOnly, MovaFanSpeed.Standard);
     await vi.waitFor(() => expect(areas().currentArea).toBeNull());
   });
 
@@ -444,7 +444,7 @@ describe('MOVA robotic vacuum endpoint', () => {
     await run(2);
 
     await vi.waitFor(() => expect(areas().selectedAreas).toEqual([]));
-    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Standard);
+    expect(cloud.startCleaning).toHaveBeenCalledWith(movaDevice.did, MovaCleaningMode.VacuumOnly, MovaFanSpeed.Standard);
     await vi.waitFor(() => expect(areas().currentArea).toBeNull());
   });
 
@@ -947,7 +947,7 @@ describe('MOVA robotic vacuum endpoint', () => {
         state: MovaState.Sweeping,
         status: MovaStatus.Cleaning,
         battery: 50,
-        cleaningMode: MovaCleaningMode.Mopping,
+        cleaningMode: MovaCleaningMode.MopOnly,
         errorCode: MovaErrorCode.MainBrushJammed,
       }),
     );

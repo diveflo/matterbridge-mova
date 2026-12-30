@@ -91,17 +91,7 @@ const cleanModeByMode = new Map(RVC_CLEAN_MODES.map((mode) => [mode.mode, mode])
 export const RVC_SUPPORTED_CLEAN_MODES = RVC_CLEAN_MODES.map(({ label, mode, modeTags }) => ({ label, mode, modeTags }));
 
 // Standard states (0-127) must not have an operationalStateLabel.
-export const RVC_OPERATIONAL_STATES = [
-  { operationalStateId: RvcOperationalStateValue.Stopped },
-  { operationalStateId: RvcOperationalStateValue.Running },
-  { operationalStateId: RvcOperationalStateValue.Paused },
-  { operationalStateId: RvcOperationalStateValue.Error },
-  { operationalStateId: RvcOperationalStateValue.SeekingCharger },
-  { operationalStateId: RvcOperationalStateValue.Charging },
-  { operationalStateId: RvcOperationalStateValue.Docked },
-  { operationalStateId: RvcOperationalStateValue.EmptyingDustBin },
-  { operationalStateId: RvcOperationalStateValue.CleaningMop },
-];
+export const RVC_OPERATIONAL_STATES = Object.values(RvcOperationalStateValue).map((operationalStateId) => ({ operationalStateId }));
 
 const suctionLevels: Record<MovaSuctionLevelName, MovaFanSpeed> = {
   quiet: MovaFanSpeed.Quiet,
@@ -111,7 +101,7 @@ const suctionLevels: Record<MovaSuctionLevelName, MovaFanSpeed> = {
 };
 
 export function configuredSuctionLevel(value: unknown): MovaFanSpeed {
-  if (typeof value === 'string' && value in suctionLevels) return suctionLevels[value as MovaSuctionLevelName];
+  if (typeof value === 'string' && Object.hasOwn(suctionLevels, value)) return suctionLevels[value as MovaSuctionLevelName];
   return MovaFanSpeed.Standard;
 }
 
@@ -123,9 +113,9 @@ export function rvcToMovaCleanMode(rvcMode: number, vacuumAndMopMode: MovaVacuum
   const mode = cleanModeByMode.get(rvcMode);
   if (!mode) return undefined;
 
-  if (mode.cleanMode === 'vac') return MovaCleaningMode.SweepingAndMopping;
-  if (mode.cleanMode === 'vac-mop') return vacuumAndMopMode === 'vac-then-mop' ? MovaCleaningMode.MoppingAfterSweeping : MovaCleaningMode.Sweeping;
-  return MovaCleaningMode.Mopping;
+  if (mode.cleanMode === 'vac') return MovaCleaningMode.VacuumOnly;
+  if (mode.cleanMode === 'vac-mop') return vacuumAndMopMode === 'vac-then-mop' ? MovaCleaningMode.VacuumThenMop : MovaCleaningMode.VacuumAndMop;
+  return MovaCleaningMode.MopOnly;
 }
 
 export function rvcToMovaFanSpeed(rvcMode: number, fallback: MovaFanSpeed): MovaFanSpeed {
@@ -141,28 +131,13 @@ export function defaultRvcCleanMode(fanSpeed: MovaFanSpeed): number {
 }
 
 export function movaToRvcCleanMode(cleaningMode: MovaCleaningMode, fanSpeed: MovaFanSpeed): number {
-  if (cleaningMode === MovaCleaningMode.SweepingAndMopping) return rvcCleanModeFor('vac', fanSpeed);
-  if (cleaningMode === MovaCleaningMode.Mopping) return rvcCleanModeFor('mop', fanSpeed);
+  if (cleaningMode === MovaCleaningMode.VacuumOnly) return rvcCleanModeFor('vac', fanSpeed);
+  if (cleaningMode === MovaCleaningMode.MopOnly) return rvcCleanModeFor('mop', fanSpeed);
   return rvcCleanModeFor('vac-mop', fanSpeed);
 }
 
-const operationalStateNames = new Map<number, string>([
-  [RvcOperationalStateValue.Stopped, 'Stopped'],
-  [RvcOperationalStateValue.Running, 'Running'],
-  [RvcOperationalStateValue.Paused, 'Paused'],
-  [RvcOperationalStateValue.Error, 'Error'],
-  [RvcOperationalStateValue.SeekingCharger, 'SeekingCharger'],
-  [RvcOperationalStateValue.Charging, 'Charging'],
-  [RvcOperationalStateValue.Docked, 'Docked'],
-  [RvcOperationalStateValue.EmptyingDustBin, 'EmptyingDustBin'],
-  [RvcOperationalStateValue.CleaningMop, 'CleaningMop'],
-]);
-
-const runModeNames = new Map<number, string>([
-  [RvcRunModeValue.Idle, 'Idle'],
-  [RvcRunModeValue.Cleaning, 'Cleaning'],
-  [RvcRunModeValue.Mapping, 'Mapping'],
-]);
+const operationalStateNames = new Map<number, string>(Object.entries(RvcOperationalStateValue).map(([name, id]) => [id, name]));
+const runModeNames = new Map<number, string>(RVC_RUN_MODES.map(({ mode, label }) => [mode, label]));
 
 export function operationalStateName(value: number): string {
   return operationalStateNames.get(value) ?? `Unknown(${value})`;

@@ -39,8 +39,6 @@ import {
   getMovaSendCommandEndpoint,
   MIOT_PROPERTIES,
   MIOT_ACTIONS,
-  MIOT_ACTION_PARAMS,
-  MOVA_STATUS_VALUES,
   isSupportedModel,
 } from './constants.js';
 import { isCleaningPhase, resolveState } from './state.js';
@@ -49,7 +47,7 @@ import { parseRoomCleaningResult } from './cleaningResult.js';
 import { startMqttConnection } from './mqttConnection.js';
 import { MAP_METHODS, MapDownloads, type MapMethod, readMapBody } from './mapStorage.js';
 import { MovaMapReader } from './mapParser.js';
-import { checkDeviceReply, mergeStatus } from './miot.js';
+import { buildCommandRequest, checkDeviceReply, mergeStatus, roomCleaningPayload } from './miot.js';
 import { diagnosticProperties, MovaDiagnostics } from './diagnostics.js';
 
 // Buffer time before token expiry to trigger refresh (5 minutes)
@@ -77,7 +75,6 @@ export class MovaCloudProtocol {
   private messageId = 0;
   private shutdown = new AbortController();
   private activePolls = new Map<string, AbortController>();
-  private pendingRequests: Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }> = new Map();
   private deviceStatusCallbacks: Map<string, (status: DeviceStatus) => void> = new Map();
   private deviceOwnerIds: Map<string, string> = new Map(); // Map device ID to owner/master UID
   private deviceModels: Map<string, string> = new Map(); // Map device ID to model
@@ -684,19 +681,6 @@ export class MovaCloudProtocol {
     try {
       const data = JSON.parse(payload) as Record<string, unknown>;
 
-      // Handle response to pending requests
-      if (data.id !== undefined && typeof data.id === 'number') {
-        const pending = this.pendingRequests.get(data.id);
-        if (pending) {
-          this.pendingRequests.delete(data.id);
-          if (data.error) {
-            pending.reject(new Error(String(data.error)));
-          } else {
-            pending.resolve(data.result);
-          }
-        }
-      }
-
       // Mova wraps the actual message in a "data" field
       // Structure: {"id":X,"did":Y,"data":{"id":X,"method":"properties_changed","params":[...]}}
       const innerData = (data.data as Record<string, unknown>) || data;
@@ -816,8 +800,6 @@ export class MovaCloudProtocol {
    * @param params
    */
   async sendCommand(did: string, method: string, params: unknown[] = []): Promise<unknown> {
-    // Always use cloud API - Mova MQTT broker is receive-only for clients
-    // Commands must go through the cloud API which relays to the device
     if (method === 'get_properties') return this.sendCloudCommand(did, method, params);
     this.activePolls.get(did)?.abort();
     try {
@@ -829,7 +811,7 @@ export class MovaCloudProtocol {
   }
 
   /**
-   * Send command via cloud API (fallback when MQTT not available).
+   * Send a command through the device’s cloud shard.
    * Uses the Mova Cloud API format with wrapped data field.
    *
    * @param did
@@ -846,37 +828,7 @@ export class MovaCloudProtocol {
 
     const id = ++this.messageId;
 
-    // Format params based on method type
-    let formattedParams: unknown;
-    if (method === 'action' && Array.isArray(params) && params.length >= 2) {
-      // MIOT action format: { did, siid, aiid, in }
-      formattedParams = {
-        did,
-        siid: params[0],
-        aiid: params[1],
-        in: params[2] || [],
-      };
-    } else if (method === 'set_properties' && Array.isArray(params)) {
-      // MIOT set_properties format: array of { did, siid, piid, value }
-      formattedParams = params.map((p) => {
-        const prop = p as { siid: number; piid: number; value: unknown };
-        return { did, siid: prop.siid, piid: prop.piid, value: prop.value };
-      });
-    } else {
-      formattedParams = params;
-    }
-
-    // Mova cloud API format: command wrapped in "data" field
-    const requestBody = {
-      did,
-      id,
-      data: {
-        did,
-        id,
-        method,
-        params: formattedParams,
-      },
-    };
+    const requestBody = buildCommandRequest(did, id, method, params);
 
     this.log.info(`Sending cloud command: ${method}`);
 
@@ -951,6 +903,12 @@ export class MovaCloudProtocol {
     return false;
   }
 
+  // Wait for each device acknowledgement before sending the next write or starting the job.
+  private async configureCleaning(did: string, mode?: MovaCleaningMode, fan?: MovaFanSpeed): Promise<void> {
+    if (mode !== undefined) await this.setCleaningMode(did, mode);
+    if (fan !== undefined) await this.setSuctionLevel(did, fan);
+  }
+
   /**
    * Start vacuum cleaning.
    *
@@ -961,12 +919,7 @@ export class MovaCloudProtocol {
    */
   async startCleaning(did: string, cleaningMode?: MovaCleaningMode, fanSpeed?: MovaFanSpeed, confirm: boolean = false): Promise<boolean> {
     try {
-      if (cleaningMode !== undefined) {
-        await this.setCleaningMode(did, cleaningMode);
-      }
-      if (fanSpeed !== undefined) {
-        await this.setSuctionLevel(did, fanSpeed);
-      }
+      if (cleaningMode !== undefined || fanSpeed !== undefined) await this.configureCleaning(did, cleaningMode, fanSpeed);
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startClean.siid, MIOT_ACTIONS.startClean.aiid, []]);
 
       if (confirm) {
@@ -1083,36 +1036,14 @@ export class MovaCloudProtocol {
    * @param did
    * @param roomIds
    * @param repeat - Number of cleaning passes (default 1)
-   * @param cleaningMode - MOVA S70 raw mode: 2=vacuum only, 1=mop only, 0=vacuum+mop, 3=vacuum then mop
+   * @param cleaningMode - Cleaning mode for property 4.23
    */
-  async cleanRooms(
-    did: string,
-    roomIds: number[],
-    repeat: number = 1,
-    cleaningMode: MovaCleaningMode = MovaCleaningMode.SweepingAndMopping,
-    fanSpeed?: MovaFanSpeed,
-  ): Promise<boolean> {
+  async cleanRooms(did: string, roomIds: number[], repeat: number = 1, cleaningMode: MovaCleaningMode = MovaCleaningMode.VacuumOnly, fanSpeed?: MovaFanSpeed): Promise<boolean> {
     try {
-      await this.setCleaningMode(did, cleaningMode);
-      if (fanSpeed !== undefined) {
-        await this.setSuctionLevel(did, fanSpeed);
-      }
-
-      // Segment format: [segment_id, repeat, fan, water, order]
-      const suctionLevel = fanSpeed ?? MovaFanSpeed.Standard;
-      const waterLevel = this.roomWaterLevelForCleaningMode(cleaningMode);
-      const segmentData = JSON.stringify({
-        selects: roomIds.map((id, index) => [id, repeat, suctionLevel, waterLevel, index + 1]),
-      });
-
-      this.log.info(`Starting room clean for ${roomIds.join(', ')} (mode=${cleaningMode}, fan=${suctionLevel})`);
-      this.log.debug(`Segment data: ${segmentData}`);
-
-      const payload = [
-        { piid: MIOT_ACTION_PARAMS.status, value: MOVA_STATUS_VALUES.segmentCleaning },
-        { piid: MIOT_ACTION_PARAMS.cleaningProperties, value: segmentData },
-      ];
-
+      await this.configureCleaning(did, cleaningMode, fanSpeed);
+      const suction = fanSpeed ?? MovaFanSpeed.Standard;
+      const payload = roomCleaningPayload(roomIds, repeat, cleaningMode, suction);
+      this.log.info(`Starting room clean for ${roomIds.join(', ')} (mode=${cleaningMode}, fan=${suction})`);
       await this.sendCommand(did, 'action', [MIOT_ACTIONS.startCustom.siid, MIOT_ACTIONS.startCustom.aiid, payload]);
       return true;
     } catch (error) {
@@ -1125,7 +1056,7 @@ export class MovaCloudProtocol {
    * Set the global cleaning mode.
    *
    * @param did - Device ID
-   * @param cleaningMode - MOVA S70 raw mode: 2=vacuum only, 1=mop only, 0=vacuum+mop, 3=vacuum then mop
+   * @param cleaningMode - Cleaning mode for property 4.23
    */
   async setCleaningMode(did: string, cleaningMode: MovaCleaningMode): Promise<void> {
     this.log.info(`Setting cleaning mode to ${cleaningMode}`);
@@ -1136,11 +1067,6 @@ export class MovaCloudProtocol {
         value: cleaningMode,
       },
     ]);
-  }
-
-  private roomWaterLevelForCleaningMode(cleaningMode: MovaCleaningMode): number {
-    // S70 Roller raw mapping: 2=vacuum only, 0=vacuum+mop.
-    return cleaningMode === MovaCleaningMode.SweepingAndMopping ? 0 : 2;
   }
 
   /**
@@ -1171,7 +1097,6 @@ export class MovaCloudProtocol {
       connection.stop();
     }
     this.mqttConnections.clear();
-    this.pendingRequests.clear();
     this.deviceStatusCallbacks.clear();
     this.roomUpdateCallbacks.clear();
     this.cleaningResultCallbacks.clear();

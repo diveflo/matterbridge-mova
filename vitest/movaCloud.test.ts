@@ -530,13 +530,13 @@ describe('MOVA cloud command payloads', () => {
     const sendCommand = vi.fn(async () => ({ ok: true }));
     cloud.sendCommand = sendCommand;
 
-    await expect(cloud.startCleaning('vacuum-1', MovaCleaningMode.MoppingAfterSweeping, MovaFanSpeed.Max)).resolves.toBe(true);
+    await expect(cloud.startCleaning('vacuum-1', MovaCleaningMode.VacuumThenMop, MovaFanSpeed.Max)).resolves.toBe(true);
 
     expect(sendCommand).toHaveBeenNthCalledWith(1, 'vacuum-1', 'set_properties', [
       {
         siid: MIOT_PROPERTIES.cleaningMode.siid,
         piid: MIOT_PROPERTIES.cleaningMode.piid,
-        value: MovaCleaningMode.MoppingAfterSweeping,
+        value: MovaCleaningMode.VacuumThenMop,
       },
     ]);
     expect(sendCommand).toHaveBeenNthCalledWith(2, 'vacuum-1', 'set_properties', [
@@ -554,13 +554,13 @@ describe('MOVA cloud command payloads', () => {
     const sendCommand = vi.fn(async () => ({ ok: true }));
     cloud.sendCommand = sendCommand;
 
-    await expect(cloud.cleanRooms('vacuum-1', [12, 11], 2, MovaCleaningMode.SweepingAndMopping, MovaFanSpeed.Intense)).resolves.toBe(true);
+    await expect(cloud.cleanRooms('vacuum-1', [12, 11], 2, MovaCleaningMode.VacuumOnly, MovaFanSpeed.Intense)).resolves.toBe(true);
 
     expect(sendCommand).toHaveBeenNthCalledWith(1, 'vacuum-1', 'set_properties', [
       {
         siid: MIOT_PROPERTIES.cleaningMode.siid,
         piid: MIOT_PROPERTIES.cleaningMode.piid,
-        value: MovaCleaningMode.SweepingAndMopping,
+        value: MovaCleaningMode.VacuumOnly,
       },
     ]);
     expect(sendCommand).toHaveBeenNthCalledWith(2, 'vacuum-1', 'set_properties', [
@@ -593,7 +593,7 @@ describe('MOVA cloud command payloads', () => {
     const sendCommand = vi.fn(async () => ({ ok: true }));
     cloud.sendCommand = sendCommand;
 
-    await cloud.cleanRooms('vacuum-1', [12], 1, MovaCleaningMode.Mopping);
+    await cloud.cleanRooms('vacuum-1', [12], 1, MovaCleaningMode.MopOnly);
 
     expect(sendCommand).toHaveBeenLastCalledWith('vacuum-1', 'action', [
       MIOT_ACTIONS.startCustom.siid,
