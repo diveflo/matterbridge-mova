@@ -473,6 +473,35 @@ describe('MOVA platform lifecycle', () => {
     expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(5);
   });
 
+  it.each([true, false])('only checks an unconfirmed start once at its deadline (live confirmation: %s)', async (confirmed) => {
+    const { platform, cloud } = createPlatform();
+    const device = {
+      ...discoveredDevice,
+      startConfirmationDeadline: undefined as number | undefined,
+      updateStatus: (report: DeviceStatus) => {
+        if (report.status === MovaStatus.SegmentCleaning) device.startConfirmationDeadline = undefined;
+      },
+    };
+    (platform as any).devices.set(cloudDevice.did, device);
+    (platform as any).cloudDevices.set(cloudDevice.did, cloudDevice);
+    cloud.connectMqtt.mockImplementationOnce(async (_, changed) => {
+      changed(true);
+      return true;
+    });
+    cloud.getDeviceProperties.mockResolvedValue({ ...activeStatus, state: 13, status: 6 });
+    await platform.onConfigure();
+    device.startConfirmationDeadline = Date.now() + 15_000;
+    platform.refreshAfterCommand(cloudDevice.did);
+    await vi.advanceTimersByTimeAsync(3794);
+    if (confirmed) cloud.onDeviceStatus.mock.calls[0][1]({ ...activeStatus, state: 1, status: 18 });
+    await vi.advanceTimersByTimeAsync(15_000 - 3794 - 1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(confirmed ? 1 : 2);
+    await vi.advanceTimersByTimeAsync(880_000);
+    expect(cloud.getDeviceProperties).toHaveBeenCalledTimes(confirmed ? 1 : 2);
+  });
+
   it('refreshes immediately after commands and queues a single fresh read behind an in-flight poll', async () => {
     const { platform, cloud } = createPlatform();
     (platform as any).devices.set(cloudDevice.did, discoveredDevice);

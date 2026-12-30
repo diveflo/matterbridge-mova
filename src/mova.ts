@@ -18,6 +18,8 @@ import { MovaStatus, MovaCleaningMode } from './types.js';
 import { getOperationalStateFromMova, getOperationalErrorFromMova } from './constants.js';
 import {
   BatChargeState,
+  cyclePhase,
+  type CyclePhase,
   RvcOperationalStateValue as Operational,
   RvcRunModeValue as RunMode,
   RVC_OPERATIONAL_STATES,
@@ -39,7 +41,8 @@ export interface MovaVacuumDevice {
   name: string;
   model: string;
   device: RoboticVacuumCleaner;
-  updateStatus: (status: DeviceStatus) => void;
+  readonly startConfirmationDeadline?: number;
+  updateStatus: (status: DeviceStatus) => Promise<void>;
   updateRoomCleaningResult: (result: RoomCleaningResult) => void;
   updateRooms: (rooms: RoomInfo[], tracking?: RoomTracking) => void;
 }
@@ -122,7 +125,8 @@ export async function discoverAndRegisterDevices(
   // command methods instead, and let the base servers commit only accepted actions.
   let pendingCleanMode: number | undefined;
   let invalidSelection = false;
-  let latestStatus: { status: DeviceStatus; run: number; op: number; error: number | null } | undefined;
+  let acceptedStarts = 0;
+  let latestStatus: { status: DeviceStatus; phase: CyclePhase } | undefined;
   let latestMap: RoomTracking | undefined;
 
   function selection(): number[] {
@@ -217,16 +221,16 @@ export async function discoverAndRegisterDevices(
       if (!started) return { status: ModeStatus.GenericFailure, statusText: 'MOVA command failed' };
 
       const result = await super.changeToMode(request);
+      acceptedStarts++;
       pendingCleanMode = undefined;
+      battery.state.batChargeState = BatChargeState.IsNotCharging;
       const pending = roomProgress.start(targetAreas, startedAt);
       if (latestMap && latestMap !== beforeMap) roomProgress.observeMap(latestMap);
       // A live report can beat the cloud acknowledgement.
-      if (latestStatus && latestStatus !== beforeStart) {
-        const { status, run, op, error } = latestStatus;
-        publishAreas({ ...pending, ...roomProgress.update(status, run, op, error !== null, targetAreas) });
+      if (latestStatus && latestStatus !== beforeStart && latestStatus.phase !== 'idle') {
+        publishAreas({ ...pending, ...roomProgress.update(latestStatus.status, latestStatus.phase, targetAreas) });
       } else {
         publishAreas(pending);
-        battery.state.batChargeState = BatChargeState.IsNotCharging;
       }
       return result;
     }
@@ -237,14 +241,47 @@ export async function discoverAndRegisterDevices(
   }
 
   class OperationalServer extends MatterbridgeRvcOperationalStateServer {
+    // Command-driven starts/stops already call the base timer methods. They
+    // are idempotent, so telemetry can also bracket app and scheduled runs.
+    syncCycle(phase: CyclePhase, op: number, failure?: number): void {
+      const timing = this.internal;
+      // Station breaks keep a cycle open, but only Paused contributes to PausedTime.
+      if (op === Operational.Paused && phase === 'paused') {
+        if (this.state.operationalState !== Operational.Paused) {
+          timing.operationalStateBeforePause = this.state.operationalState === Operational.SeekingCharger ? Operational.SeekingCharger : Operational.Running;
+        }
+        if (timing.operationStartedAt !== undefined) timing.pausedSinceMs ??= Date.now();
+        return;
+      }
+      if (timing.pausedSinceMs !== undefined) {
+        timing.pausedAccumulatedMs += Date.now() - timing.pausedSinceMs;
+        timing.pausedSinceMs = undefined;
+      }
+      if (phase === 'paused' || phase === 'dockBreak') return;
+      if (failure !== undefined && timing.operationStartedAt !== undefined) {
+        // Matterbridge's completeOperation always reports NoError.
+        this.events.operationCompletion.emit(
+          {
+            completionErrorCode: failure,
+            totalOperationalTime: Math.round((Date.now() - timing.operationStartedAt) / 1000),
+            pausedTime: Math.round(timing.pausedAccumulatedMs / 1000),
+          },
+          this.context,
+        );
+        timing.operationStartedAt = undefined;
+        timing.pausedAccumulatedMs = 0;
+      }
+      if (phase === 'cleaning' || phase === 'mapping') this.beginOperation();
+      else if (failure === undefined) this.completeOperation();
+    }
+
     override async pause() {
-      const { runMode, tx } = await lockVacuum(this.agent);
+      const { tx } = await lockVacuum(this.agent);
       const op = this.state.operationalState;
       if (op !== Operational.Running && op !== Operational.SeekingCharger) return super.pause();
       tx.onFinalize(refresh);
       if (!(await send('Pause', () => cloud.pauseCleaning(device.did)))) return operationFailed();
       const response = await super.pause();
-      runMode.state.currentMode = RunMode.Idle;
       publishAreas(roomProgress.pause());
       return response;
     }
@@ -255,7 +292,10 @@ export async function discoverAndRegisterDevices(
       tx.onFinalize(refresh);
       if (!(await send('Resume', () => cloud.resumeCleaning(device.did)))) return operationFailed(OperationalState.ErrorState.UnableToStartOrResume);
       const response = await super.resume();
-      runMode.state.currentMode = operational.state.operationalState === Operational.SeekingCharger ? RunMode.Idle : RunMode.Cleaning;
+      if (runMode.state.currentMode === RunMode.Idle && operational.state.operationalState === Operational.Running) {
+        runMode.state.currentMode = RunMode.Cleaning;
+        this.beginOperation();
+      }
       return response;
     }
 
@@ -281,23 +321,39 @@ export async function discoverAndRegisterDevices(
   rvc.behaviors.inject(OperationalServer);
 
   async function updateStatus(status: DeviceStatus): Promise<void> {
-    const op = getOperationalStateFromMova(status.state, status.status);
-    const run = getRunModeFromMova(status.state, status.status);
+    const startsAtReceipt = acceptedStarts;
+    const rawRun = getRunModeFromMova(status.state, status.status);
     const error = getOperationalErrorFromMova(status.errorCode);
-    latestStatus = { status, run, op, error };
-    const report = roomProgress.update(status, run, op, error !== null, selection());
+    const op = error === null ? getOperationalStateFromMova(status.state, status.status) : Operational.Error;
+    const phase = cyclePhase(status, rawRun, op);
+    latestStatus = { status, phase };
+    const deadline = roomProgress.startConfirmationDeadline;
+    if (phase === 'unknown' || (phase === 'idle' && deadline !== undefined && Date.now() < deadline)) return;
+    const newExternalJob = phase === 'cleaning' && roomProgress.staleStart;
+    if (newExternalJob) roomProgress.finish(true);
+    const unconfirmed = (phase === 'idle' && deadline !== undefined) || newExternalJob;
+    const report = roomProgress.update(status, phase, selection());
     publishAreas(report);
-    log.info(
-      `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status} -> Matter operationalState=${operationalStateName(op)}(${op}), runMode=${runModeName(run)}(${run}), currentArea=${report?.currentArea ?? 'null'}`,
-    );
 
-    // Publish a coherent snapshot. The endpoint also changes in command transactions,
-    // so comparing with a private copy of the previous report can suppress corrections.
     try {
       await rvc.act(async (agent) => {
-        const { runMode, operational, clean, battery } = await lockVacuum(agent);
+        const { runMode, clean, battery } = await lockVacuum(agent);
+        // A pre-acknowledgement dock report may have waited behind Start's lock.
+        if (phase === 'idle' && startsAtReceipt !== acceptedStarts) return;
+        const operational = agent.get(OperationalServer);
+        const interrupted = phase === 'paused' || phase === 'dockBreak';
+        const run = interrupted ? runMode.state.currentMode : phase === 'returning' ? RunMode.Idle : rawRun;
+        const failure = unconfirmed
+          ? OperationalState.ErrorState.UnableToStartOrResume
+          : phase === 'failed'
+            ? (error ?? OperationalState.ErrorState.UnableToCompleteOperation)
+            : undefined;
+        operational.syncCycle(phase, op, failure);
+        log.info(
+          `Status mapping for ${device.name}: MOVA state=${status.state}, status=${status.status} -> Matter operationalState=${operationalStateName(op)}(${op}), runMode=${runModeName(run)}(${run}), currentArea=${report?.currentArea ?? 'null'}`,
+        );
         runMode.state.currentMode = run;
-        operational.state.operationalState = error === null ? op : Operational.Error;
+        operational.state.operationalState = op;
         if (operational.state.operationalError.errorStateId !== (error ?? 0)) operational.state.operationalError = { errorStateId: error ?? 0 };
         if (op === Operational.Running) pendingCleanMode = undefined;
         if (pendingCleanMode === undefined && status.cleaningMode !== undefined) clean.state.currentMode = movaToRvcCleanMode(status.cleaningMode, status.fanSpeed);
@@ -373,6 +429,9 @@ export async function discoverAndRegisterDevices(
       name: device.name,
       model: device.model,
       device: rvc,
+      get startConfirmationDeadline() {
+        return roomProgress.startConfirmationDeadline;
+      },
       updateStatus,
       updateRooms,
       updateRoomCleaningResult,

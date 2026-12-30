@@ -8,11 +8,13 @@
 import { CommonAreaNamespaceTag as Area } from 'matterbridge/matter';
 import { ServiceArea } from 'matterbridge/matter/clusters';
 
-import { MovaState, MovaStatus, type DeviceStatus, type RoomCleaningResult, type RoomInfo, type RoomTracking } from './types.js';
-import { RvcOperationalStateValue as Operational, RvcRunModeValue as Mode } from './rvcModes.js';
+import { MovaStatus, type DeviceStatus, type RoomCleaningResult, type RoomInfo, type RoomTracking } from './types.js';
+import type { CyclePhase } from './rvcModes.js';
 
 const Progress = ServiceArea.OperationalStatus;
-const START_CONFIRMATION_MS = 120_000;
+// The S70 can repeat its pre-start dock state for several seconds after acknowledgement.
+const START_CONFIRMATION_MS = 15_000;
+const RESULT_START_TOLERANCE_MS = 120_000;
 // Includes the trip back to the dock. The S70 sends its record after charging starts.
 const RESULT_WINDOW_MS = 10 * 60_000;
 
@@ -51,8 +53,6 @@ export interface AreaReport {
   progress?: ServiceArea.Progress[];
 }
 
-const dockBreaks = new Set([MovaStatus.ReturningWashing, MovaStatus.Washing, MovaStatus.SelfWashing, MovaStatus.BackWashing, MovaStatus.AutoEmptying, MovaStatus.FillingWater]);
-
 function newJob(targets: number[]) {
   return {
     targets: [...targets],
@@ -81,6 +81,15 @@ export class RoomProgress {
   private position?: number | null;
 
   constructor(private supported: number[]) {}
+
+  get startConfirmationDeadline(): number | undefined {
+    return this.job?.awaitingStartUntil;
+  }
+
+  // If confirmation never arrived, a much later clean is a separate job.
+  get staleStart(): boolean {
+    return this.job?.awaitingStartUntil !== undefined && Date.now() - this.job.startedAt > RESULT_START_TOLERANCE_MS;
+  }
 
   // Expire on the next input. The last published list remains available in
   // Matter even if no record ever arrives. No timer or extra poll is needed.
@@ -128,7 +137,10 @@ export class RoomProgress {
   }
 
   pause(): AreaReport | undefined {
-    if (this.job) this.job.cleaning = false;
+    if (this.job) {
+      this.job.cleaning = false;
+      this.job.awaitingStartUntil = undefined;
+    }
     return this.job && this.report();
   }
 
@@ -172,7 +184,7 @@ export class RoomProgress {
     if (job?.returningAt === undefined) return;
     // The device reports whole seconds and may start several seconds after the command.
     const earliest = Math.floor(job.startedAt / 1000) * 1000;
-    const latest = Math.min(job.startedAt + START_CONFIRMATION_MS, job.returningAt);
+    const latest = Math.min(job.startedAt + RESULT_START_TOLERANCE_MS, job.returningAt);
     if (result.startedAt < earliest || result.startedAt > latest) return;
     if (result.outcome !== 1) return this.finish(true);
 
@@ -205,23 +217,15 @@ export class RoomProgress {
     };
   }
 
-  update(status: DeviceStatus, runMode: number, operational: number, failed: boolean, selection: number[]): AreaReport | undefined {
+  update(status: DeviceStatus, phase: CyclePhase, selection: number[]): AreaReport | undefined {
     this.expireResult();
-    const { state, status: activity, currentArea } = status;
-    if (failed || operational === Operational.Error || state === MovaState.Error || activity === MovaStatus.Error) return this.finish(true);
-
-    // On the S70 state=1 can persist throughout status=18 (segment cleaning).
-    const paused = operational === Operational.Paused;
-    const dockBreak = dockBreaks.has(activity) || state === MovaState.Washing || state === MovaState.ReturningAutoEmpty;
-    const returning = activity === MovaStatus.BackHome || state === MovaState.GoCharging || state === MovaState.Returning;
-    const cleaning = runMode === Mode.Cleaning && operational === Operational.Running && !dockBreak && !returning;
+    const { status: activity, currentArea } = status;
+    if (phase === 'unknown') return;
+    if (phase === 'failed' || phase === 'mapping') return this.finish(true);
+    const cleaning = phase === 'cleaning';
     if (this.job?.returningAt !== undefined) {
       if (!cleaning) return;
       this.job = undefined;
-    }
-    if (this.job?.awaitingStartUntil !== undefined && Date.now() > this.job.awaitingStartUntil) {
-      this.job = undefined;
-      this.position = undefined;
     }
     if (cleaning && !this.job) {
       // App, scheduled and already-running jobs have no confirmed Matter target.
@@ -242,8 +246,8 @@ export class RoomProgress {
       if (!job) return { currentArea: this.position };
     }
     if (!job) return;
-    if (dockBreak) this.position = undefined;
-    if (paused || dockBreak) return this.report();
+    if (phase === 'dockBreak') this.position = undefined;
+    if (phase === 'paused' || phase === 'dockBreak') return this.pause();
 
     if (cleaning) {
       if (activity === MovaStatus.SegmentCleaning && !job.segment) {
@@ -264,8 +268,7 @@ export class RoomProgress {
       return this.report(active, inferred);
     }
 
-    // The immediate post-command read can still show the previous idle state.
-    if (job.awaitingStartUntil !== undefined || (state === MovaState.Unknown && activity === MovaStatus.Unknown)) return;
+    if (job.awaitingStartUntil !== undefined) return this.finish(true);
     if (job.segment) {
       job.returningAt = Date.now();
       this.position = undefined;
