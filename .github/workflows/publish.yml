@@ -2,6 +2,16 @@ name: Publish to npm
 
 on:
   workflow_dispatch:
+    inputs:
+      release_type:
+        description: Version increment for the latest release
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
   workflow_run:
     workflows:
       - CI
@@ -77,8 +87,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Bump patch version
-        run: 'npm version patch -m "chore(release): v%s [skip ci]"'
+      - name: Bump release version
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
+        run: 'npm version "$RELEASE_TYPE" -m "chore(release): v%s [skip ci]"'
 
       - name: Build release package
         id: package

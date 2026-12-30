@@ -71,15 +71,3 @@ Example:
 | `refreshInterval`      | No       | `120`      | Idle polling interval in seconds when MQTT is unavailable. Values below 120 use 120 seconds.                                           |
 | `diagnostics`          | No       | `false`    | Log selected MOVA readings, commands and Matter transitions at info level for troubleshooting.                                         |
 | `unregisterOnShutdown` | No       | `false`    | Unregister devices when the plugin shuts down. Mostly useful during development.                                                       |
-
-### Status updates
-
-Each vacuum receives live updates over MQTT. While subscribed, the plugin checks the cloud every 15 minutes, even during cleaning. After a Matter cleaning or docking command, it requests a fresh status even if the command reply was lost. The plugin retries transient read failures within a 15-second deadline. It never automatically repeats a robot action or a settings change.
-
-After an accepted Start, the plugin allows up to 15 seconds for MOVA to confirm cleaning. During that window an old dock report cannot trigger a second Start or prevent Stop. If confirmation is still missing, the plugin requests one more status at the deadline. A pause or a mid-clean return for mop washing or dust collection preserves the cleaning cycle and room progress. A final return ends the cycle, even if the room result arrives after docking.
-
-The plugin reports `CleaningMop` and `EmptyingDustBin` to Matter and clears the active room during station service. Your controller chooses how to display these states.
-
-The plugin detects mop drying from either the robot state (`2.1=8`) or the wash base status (`4.25=2`). Matter has no dedicated vacuum state for mop drying, so the plugin reports `Charging` or `Docked` according to the robot’s power status. Drying keeps fallback polling active and leaves the cleaning job complete.
-
-If MQTT disconnects or the broker rejects all status subscriptions, the plugin polls every 15 seconds during active tasks (including washing and drying) and uses `refreshInterval` while idle. Polling and Matter use the same interpretation of physical state, activity, task and station reports. When the subscription recovers, the plugin requests one fresh status and then resumes 15-minute checks. A pending command refresh shares that read.
